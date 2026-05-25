@@ -59,3 +59,36 @@ def test_all_lanes_cycle_in_four_decisions():
     )
 
 
+# ── Test 4: Edge case — all equal counts → round-robin ───────────────────────
+
+def test_equal_counts_round_robin():
+    """With equal counts, no lane should be starved — all 4 must appear in 8 decisions."""
+    lm = LaneManager()
+    lm.update({'L1': 5, 'L2': 5, 'L3': 5, 'L4': 5})
+
+    released = []
+    for _ in range(8):
+        d = lm.decide()
+        released.append(d['release_lane'])
+
+    # Each lane should appear at least once
+    for lane in ['L1', 'L2', 'L3', 'L4']:
+        assert lane in released, f"{lane} never released in 8 equal-count decisions"
+
+
+# ── Test 5: Green time is clamped ────────────────────────────────────────────
+
+def test_green_time_clamped():
+    """Green time must always be between MIN_GREEN (10) and MAX_GREEN (60)."""
+    lm = LaneManager()
+
+    # Extreme: one lane has all vehicles
+    lm.update({'L1': 1000, 'L2': 0, 'L3': 0, 'L4': 0})
+    d = lm.decide()
+    assert 10 <= d['green_seconds'] <= 60, f"Green time out of range: {d['green_seconds']}"
+
+    # Extreme: all zero
+    lm.reset()
+    lm.update({'L1': 0, 'L2': 0, 'L3': 0, 'L4': 0})
+    d = lm.decide()
+    assert 10 <= d['green_seconds'] <= 60, f"Green time out of range on zero counts: {d['green_seconds']}"
