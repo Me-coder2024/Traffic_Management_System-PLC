@@ -23,3 +23,22 @@ class StateStore:
             if lane in counts:
                 self.lane_counts[lane] = max(0, int(counts[lane]))
 
+    def record_release(self, lane: str, green_seconds: int):
+        """Called after a release decision — update wait times and timestamps."""
+        for l in LANES:
+            if l == lane:
+                self.wait_time[l] = 0
+                self.last_released[l] = time.time()
+            else:
+                self.wait_time[l] += green_seconds
+        self.release_history.append(lane)
+        # Keep history bounded
+        if len(self.release_history) > 100:
+            self.release_history = self.release_history[-100:]
+
+    def get_snapshot(self) -> dict:
+        return {
+            'lane_counts':    dict(self.lane_counts),
+            'wait_time':      dict(self.wait_time),
+            'last_released':  dict(self.last_released),
+        }
