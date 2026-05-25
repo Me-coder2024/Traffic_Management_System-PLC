@@ -505,3 +505,370 @@
 
 </div>
 
+<script>
+/* ═══════════════════════════════════════════════════════════════
+   Smart Traffic Signal Dashboard — Frontend Logic
+   Polls /api/signal/decision every 2 seconds.
+   ═══════════════════════════════════════════════════════════════ */
+
+const LANES = ['L1', 'L2', 'L3', 'L4'];
+const LANE_LABELS = { L1: 'Lane 1', L2: 'Lane 2', L3: 'Lane 3', L4: 'Lane 4' };
+const LANE_ICONS  = { L1: '🛣️', L2: '🛤️', L3: '🚧', L4: '🏁' };
+
+let decisionCount = 0;
+let countdownInterval = null;
+let countdownRemaining = 0;
+let currentGreenLane = null;
+
+// ── Build lane cards ──────────────────────────────────────────
+function buildLaneCards() {
+    const grid = document.getElementById('lanesGrid');
+    grid.innerHTML = '';
+    LANES.forEach(lane => {
+        grid.innerHTML += `
+        <div class="lane-card red-waiting" id="card_${lane}">
+            <div class="lane-header">
+                <div>
+                    <div class="lane-id">${LANE_ICONS[lane]} ${LANE_LABELS[lane]}</div>
+                </div>
+                <div class="signal-dot red" id="dot_${lane}"></div>
+            </div>
+
+            <!-- Video Preview Window -->
+            <div class="lane-preview-container" id="preview_container_${lane}">
+                <div class="lane-preview-placeholder" id="placeholder_${lane}">
+                    <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 10.5l4.72-4.72a.75.75 0 011.28.53v11.38a.75.75 0 01-1.28.53l-4.72-4.72M4.5 18.75h9a2.25 2.25 0 002.25-2.25v-9a2.25 2.25 0 00-2.25-2.25h-9A2.25 2.25 0 002.25 7.5v9a2.25 2.25 0 002.25 2.25z" />
+                    </svg>
+                    <span>No Feed Active</span>
+                </div>
+                <img class="lane-preview-img" id="preview_img_${lane}" style="display:none;" src="" alt="Lane ${lane} Feed">
+            </div>
+
+            <!-- Per-Lane Feed Controls -->
+            <div class="lane-controls">
+                <div class="control-tabs">
+                    <button class="control-tab active" id="tab_btn_upload_${lane}" onclick="switchTab('${lane}', 'upload')">📤 Video</button>
+                    <button class="control-tab" id="tab_btn_live_${lane}" onclick="switchTab('${lane}', 'live')">📹 Live</button>
+                </div>
+                
+                <!-- Upload Tab Content -->
+                <div class="tab-content active" id="tab_upload_${lane}">
+                    <div class="upload-input-wrap">
+                        <label class="file-label" for="file_input_${lane}" id="file_label_${lane}">Choose MP4 Video</label>
+                        <input type="file" id="file_input_${lane}" class="file-input" accept="video/mp4,video/x-m4v,video/*" onchange="handleFileSelect('${lane}')">
+                        <button class="action-btn" onclick="uploadVideo('${lane}')">Upload</button>
+                    </div>
+                </div>
+
+                <!-- Live Tab Content -->
+                <div class="tab-content" id="tab_live_${lane}">
+                    <div class="live-input-wrap">
+                        <input type="text" id="live_source_${lane}" class="live-source-input" value="0" placeholder="Camera index / RTSP URL">
+                        <button class="action-btn" onclick="startLive('${lane}')">Start</button>
+                    </div>
+                </div>
+
+                <!-- Stop Processing -->
+                <button class="action-btn btn-stop" id="btn_stop_${lane}" style="display:none;" onclick="stopLane('${lane}')">Stop Processing</button>
+                
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-top: 8px;">
+                    <span class="status-badge idle" id="status_badge_${lane}">Idle</span>
+                </div>
+            </div>
+
+            <div class="vehicle-count" id="count_${lane}">0</div>
+            <div class="vehicle-label">vehicles detected</div>
+            <div class="lane-meta">
+                <span class="meta-badge badge-wait" id="wait_${lane}">Wait: 0s</span>
+                <span class="meta-badge badge-priority" id="prio_${lane}">Priority: 0</span>
+                <span class="meta-badge badge-green-time" id="gt_${lane}">Green: —s</span>
+            </div>
+            <div class="countdown-bar-wrap" id="cdwrap_${lane}">
+                <div class="countdown-label">
+                    <span>🟢 Green Active</span>
+                    <span id="cdtext_${lane}">—s remaining</span>
+                </div>
+                <div class="countdown-bar-bg">
+                    <div class="countdown-bar-fill" id="cdbar_${lane}" style="width:100%"></div>
+                </div>
+            </div>
+        </div>`;
+    });
+}
+
+// ── Update UI from decision payload ──────────────────────────
+function applyDecision(data) {
+    const active = data.release_lane;
+    const greenSecs = data.green_seconds;
+    const priorities = data.all_priorities || {};
+    const greenTimes = data.all_green_times || {};
+    const counts = data.lane_counts || {};
+    const waits = data.wait_times || {};
+
+    // Status bar
+    document.getElementById('activeLane').textContent = active;
+    document.getElementById('greenSecsDisplay').textContent = greenSecs + 's';
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    document.getElementById('totalVehicles').textContent = total;
+    decisionCount++;
+    document.getElementById('decisionCount').textContent = decisionCount;
+
+    // Per-lane cards
+    LANES.forEach(lane => {
+        const card = document.getElementById('card_' + lane);
+        const dot  = document.getElementById('dot_' + lane);
+        const isGreen = lane === active;
+
+        // Signal state
+        card.className = 'lane-card ' + (isGreen ? 'green-active' : 'red-waiting');
+        dot.className  = 'signal-dot ' + (isGreen ? 'green' : 'red');
+
+        // Counts & meta
+        document.getElementById('count_' + lane).textContent = counts[lane] ?? 0;
+        document.getElementById('wait_' + lane).textContent  = 'Wait: ' + (waits[lane] ?? 0) + 's';
+        document.getElementById('prio_' + lane).textContent  = 'Priority: ' + (priorities[lane] ?? 0);
+        document.getElementById('gt_' + lane).textContent    = 'Green: ' + (greenTimes[lane] ?? '—') + 's';
+    });
+
+    // Countdown for active lane
+    startCountdown(active, greenSecs);
+}
+
+function startCountdown(lane, seconds) {
+    clearInterval(countdownInterval);
+    currentGreenLane = lane;
+    countdownRemaining = seconds;
+    const total = seconds;
+
+    function tick() {
+        if (countdownRemaining <= 0) {
+            clearInterval(countdownInterval);
+            return;
+        }
+        const pct = (countdownRemaining / total) * 100;
+        document.getElementById('cdbar_' + lane).style.width = pct + '%';
+        document.getElementById('cdtext_' + lane).textContent = countdownRemaining + 's remaining';
+        countdownRemaining--;
+    }
+
+    tick();
+    countdownInterval = setInterval(tick, 1000);
+}
+
+// ── Poll /api/signal/decision every 2s ───────────────────────
+async function pollDecision() {
+    try {
+        const res = await fetch('/api/signal/decision');
+        if (!res.ok) return;
+        const data = await res.json();
+        applyDecision(data);
+    } catch (e) {
+        console.warn('Poll error:', e);
+    }
+}
+
+// ── Manual push ──────────────────────────────────────────────
+document.getElementById('pushBtn').addEventListener('click', async () => {
+    const counts = {
+        L1: parseInt(document.getElementById('inp_L1').value) || 0,
+        L2: parseInt(document.getElementById('inp_L2').value) || 0,
+        L3: parseInt(document.getElementById('inp_L3').value) || 0,
+        L4: parseInt(document.getElementById('inp_L4').value) || 0,
+    };
+    try {
+        const res = await fetch('/api/signal/decision', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ counts })
+        });
+        const data = await res.json();
+        applyDecision(data);
+    } catch (e) {
+        console.error('Push error:', e);
+    }
+});
+
+// ── Per-Lane Control Helper Functions ───────────────────────
+
+function switchTab(lane, mode) {
+    const uploadBtn = document.getElementById(`tab_btn_upload_${lane}`);
+    const liveBtn = document.getElementById(`tab_btn_live_${lane}`);
+    const uploadTab = document.getElementById(`tab_upload_${lane}`);
+    const liveTab = document.getElementById(`tab_live_${lane}`);
+
+    if (mode === 'upload') {
+        uploadBtn.classList.add('active');
+        liveBtn.classList.remove('active');
+        uploadTab.classList.add('active');
+        liveTab.classList.remove('active');
+    } else {
+        uploadBtn.classList.remove('active');
+        liveBtn.classList.add('active');
+        uploadTab.classList.remove('active');
+        liveTab.classList.add('active');
+    }
+}
+
+function handleFileSelect(lane) {
+    const input = document.getElementById(`file_input_${lane}`);
+    const label = document.getElementById(`file_label_${lane}`);
+    if (input.files && input.files.length > 0) {
+        label.textContent = input.files[0].name;
+    } else {
+        label.textContent = 'Choose MP4 Video';
+    }
+}
+
+async function uploadVideo(lane) {
+    const input = document.getElementById(`file_input_${lane}`);
+    if (!input.files || input.files.length === 0) {
+        alert('Please select an MP4 video file first.');
+        return;
+    }
+    
+    const file = input.files[0];
+    const formData = new FormData();
+    formData.append('file', file);
+
+    const statusBadge = document.getElementById(`status_badge_${lane}`);
+    statusBadge.className = 'status-badge processing';
+    statusBadge.textContent = 'Uploading...';
+
+    try {
+        const res = await fetch(`/api/lane/${lane}/upload`, {
+            method: 'POST',
+            body: formData
+        });
+        const result = await res.json();
+        if (result.success) {
+            console.log(`Uploaded video for ${lane}`);
+            pollAllLaneCounts();
+        } else {
+            statusBadge.className = 'status-badge error';
+            statusBadge.textContent = result.error || 'Upload failed';
+        }
+    } catch (e) {
+        statusBadge.className = 'status-badge error';
+        statusBadge.textContent = 'Error uploading';
+        console.error(e);
+    }
+}
+
+async function startLive(lane) {
+    const sourceInput = document.getElementById(`live_source_${lane}`);
+    const source = sourceInput.value.trim() || '0';
+
+    const statusBadge = document.getElementById(`status_badge_${lane}`);
+    statusBadge.className = 'status-badge streaming';
+    statusBadge.textContent = 'Starting...';
+
+    try {
+        const res = await fetch(`/api/lane/${lane}/start_live`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source })
+        });
+        const result = await res.json();
+        if (result.success) {
+            console.log(`Started live stream for ${lane}`);
+            pollAllLaneCounts();
+        } else {
+            statusBadge.className = 'status-badge error';
+            statusBadge.textContent = result.error || 'Start failed';
+        }
+    } catch (e) {
+        statusBadge.className = 'status-badge error';
+        statusBadge.textContent = 'Error starting';
+        console.error(e);
+    }
+}
+
+async function stopLane(lane) {
+    const statusBadge = document.getElementById(`status_badge_${lane}`);
+    statusBadge.className = 'status-badge idle';
+    statusBadge.textContent = 'Stopping...';
+
+    try {
+        const res = await fetch(`/api/lane/${lane}/stop`, {
+            method: 'POST'
+        });
+        const result = await res.json();
+        if (result.success) {
+            console.log(`Stopped lane ${lane}`);
+            // Reset file input and label
+            const input = document.getElementById(`file_input_${lane}`);
+            input.value = '';
+            handleFileSelect(lane);
+            pollAllLaneCounts();
+        } else {
+            statusBadge.className = 'status-badge error';
+            statusBadge.textContent = result.error || 'Stop failed';
+        }
+    } catch (e) {
+        statusBadge.className = 'status-badge error';
+        statusBadge.textContent = 'Error stopping';
+        console.error(e);
+    }
+}
+
+async function pollAllLaneCounts() {
+    try {
+        const res = await fetch('/api/lane/all_counts');
+        if (!res.ok) return;
+        const data = await res.json();
+        
+        LANES.forEach(lane => {
+            const laneState = data[lane];
+            if (!laneState) return;
+
+            const countEl = document.getElementById('count_' + lane);
+            const statusBadge = document.getElementById('status_badge_' + lane);
+            const stopBtn = document.getElementById('btn_stop_' + lane);
+            const placeholder = document.getElementById('placeholder_' + lane);
+            const img = document.getElementById('preview_img_' + lane);
+
+            // Update live count immediately on card
+            countEl.textContent = laneState.vehicle_count;
+
+            // Update status badge
+            statusBadge.className = 'status-badge ' + laneState.status;
+            if (laneState.error) {
+                statusBadge.textContent = 'Error: ' + laneState.error;
+            } else {
+                statusBadge.textContent = laneState.status;
+            }
+
+            // Update preview feed display
+            if (laneState.status === 'processing' || laneState.status === 'streaming') {
+                stopBtn.style.display = 'block';
+                placeholder.style.display = 'none';
+                img.style.display = 'block';
+                
+                // Set MJPEG feed if not already loaded
+                if (!img.src || !img.src.includes(`/api/lane/${lane}/feed`)) {
+                    img.src = `/api/lane/${lane}/feed?t=` + new Date().getTime();
+                }
+            } else {
+                stopBtn.style.display = 'none';
+                placeholder.style.display = 'flex';
+                img.style.display = 'none';
+                if (img.src) {
+                    img.removeAttribute('src'); // stop loading MJPEG
+                }
+            }
+        });
+    } catch (e) {
+        console.warn('Error polling lane counts:', e);
+    }
+}
+
+// ── Init ─────────────────────────────────────────────────────
+buildLaneCards();
+pollDecision();
+pollAllLaneCounts();
+setInterval(pollDecision, 2000);
+setInterval(pollAllLaneCounts, 1000);
+</script>
+</body>
+</html>
