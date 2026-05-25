@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vehicle Detector Counter — AI-Powered Detection</title>
+    <meta name="description"
+        content="Detect and count vehicles in images and videos using AI. Classifies 4-wheelers, 2-wheelers, and ambulances with real-time analysis.">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body>
+
+    <!-- Processing Overlay -->
+    <div class="processing-overlay" id="processingOverlay">
+        <div class="spinner"></div>
+        <div class="processing-text" id="processingText">Analyzing Vehicles...</div>
+        <div class="processing-sub" id="processingSub">YOLOv8x is scanning your file for vehicles</div>
+    </div>
+
+    <div class="container">
+
+        <!-- Header -->
+        <header class="header">
+            <div class="header-badge">
+                <span class="dot"></span>
+                YOLOv8x Powered
+            </div>
+            <h1>🚗 Vehicle Detector Counter</h1>
+            <p>Upload media or connect a Live Camera for real-time traffic counting.</p>
+        </header>
+
+        <!-- Mode Toggle -->
+        <div class="mode-toggle" style="display:flex; justify-content:center; gap:15px; margin-bottom: 30px;">
+            <button class="new-upload-btn" id="modeUploadBtn" style="background:var(--accent-gradient);">📤 File Upload</button>
+            <button class="new-upload-btn" id="modeLiveBtn" style="background:var(--bg-card); color:var(--text-light); border: 1px solid var(--border-color);">📹 Live Camera</button>
+        </div>
+
+        <!-- Live Setup Section -->
+        <section class="live-setup-section" id="liveSetupSection" style="display:none; text-align:center; padding: 40px; background: var(--bg-card); border-radius: 16px; border: 1px dashed var(--border-color); margin-bottom: 2rem;">
+            <h2>Connect to Live Camera</h2>
+            <p style="color:var(--text-muted); margin-top: 10px; margin-bottom: 20px;">Enter an RTSP link, video feed URL, or device ID (e.g., 0 for a webcam)</p>
+            <div style="display:flex; gap:12px; max-width:500px; margin: 0 auto;">
+                <input type="text" id="cameraSource" placeholder="Enter source (0 for default)" value="0" style="flex:1; padding: 12px; border-radius: 8px; border: 1px solid var(--border-color); background: rgba(255,255,255,0.05); color: #fff; font-size:16px;">
+                <button class="new-upload-btn" id="startLiveBtn">Start Stream</button>
+            </div>
+        </section>
+
+        <!-- Upload Section -->
+        <section class="upload-section" id="uploadSection">
+            <div class="upload-zone" id="uploadZone">
+                <span class="upload-icon">📁</span>
+                <h3>Drop your file here</h3>
+                <p>or <span class="browse-btn">browse files</span> to upload</p>
+                <div class="supported-formats">
+                    <span class="format-tag">JPG</span>
+                    <span class="format-tag">PNG</span>
+                    <span class="format-tag">WEBP</span>
+                    <span class="format-tag">AVIF</span>
+                    <span class="format-tag">MP4</span>
+                    <span class="format-tag">AVI</span>
+                    <span class="format-tag">MOV</span>
+                </div>
+                <input type="file" id="fileInput" class="file-input"
+                    accept="image/*,video/*,.avif,.webp,.mp4,.avi,.mov,.mkv">
+            </div>
+        </section>
+
+        <!-- Results Section -->
+        <section class="results-section" id="resultsSection">
+
+            <!-- Results Header -->
+            <div class="results-header">
+                <h2 id="resultsTitle">📊 Detection Results</h2>
+                <div style="display:flex; gap:12px; align-items:center;">
+                    <span class="time-badge" id="timeBadge">0.00s</span>
+                    <button class="new-upload-btn" id="newUploadBtn">
+                        ⬆ New Upload
+                    </button>
+                    <button class="new-upload-btn" id="stopLiveBtn" style="display:none; background: #ef4444;">
+                        ⏹ Stop Stream
+                    </button>
+                </div>
+            </div>
+
+            <!-- Ambulance Alert -->
+            <div class="ambulance-alert" id="ambulanceAlert">
+                <span class="alert-icon">🚨</span>
+                <div>
+                    <div class="alert-text">Ambulance Detected!</div>
+                    <div class="alert-sub">Emergency vehicle identified in the scene</div>
+                </div>
+            </div>
+
+            <!-- Count Cards -->
+            <div class="counts-grid" id="countsGrid">
+                <div class="count-card four-wheeler">
+                    <span class="count-card-icon">🚗</span>
+                    <div class="count-card-label">4-Wheelers</div>
+                    <div class="count-card-value" id="countFourWheeler">0</div>
+                    <div class="count-card-detail" id="detailFourWheeler"></div>
+                </div>
+                <div class="count-card two-wheeler">
+                    <span class="count-card-icon">🏍️</span>
+                    <div class="count-card-label">2-Wheelers</div>
+                    <div class="count-card-value" id="countTwoWheeler">0</div>
+                    <div class="count-card-detail" id="detailTwoWheeler"></div>
+                </div>
+                <div class="count-card three-wheeler">
+                    <span class="count-card-icon">🛺</span>
+                    <div class="count-card-label">3-Wheelers</div>
+                    <div class="count-card-value" id="countThreeWheeler">0</div>
+                    <div class="count-card-detail" id="detailThreeWheeler"></div>
+                </div>
+                <div class="count-card heavy">
+                    <span class="count-card-icon">🚚</span>
+                    <div class="count-card-label">Heavy</div>
+                    <div class="count-card-value" id="countHeavy">0</div>
+                    <div class="count-card-detail" id="detailHeavy"></div>
+                </div>
+                <div class="count-card ambulance">
+                    <span class="count-card-icon">🚑</span>
+                    <div class="count-card-label">Emergency</div>
+                    <div class="count-card-value" id="countAmbulance">0</div>
+                </div>
+                <div class="count-card total">
+                    <span class="count-card-icon">📊</span>
+                    <div class="count-card-label">Total Vehicles</div>
+                    <div class="count-card-value" id="countTotal">0</div>
+                </div>
+            </div>
+
+            <!-- Result Media -->
+            <div class="result-media-container" id="mediaContainer">
+                <div class="result-media-header">
+                    <h3 id="mediaTitle">🔍 Annotated Output</h3>
+                    <a class="download-btn" id="downloadBtn" href="#" download>
+                        ⬇ Download
+                    </a>
+                </div>
+                <img id="resultImage" class="result-media" style="display:none;" alt="Detection result">
+                <video id="resultVideo" class="result-media" style="display:none;" controls></video>
+                <img id="liveVideoFeed" class="result-media" style="display:none;" alt="Live camera feed">
+            </div>
+
+            <!-- Detection Details -->
+            <div class="detections-panel" id="detectionsPanel" style="display:none;">
+                <div class="detections-header" id="detectionsToggle">
+                    <h3>🏷️ Detection Details (<span id="detectionCount">0</span> vehicles)</h3>
+                    <span class="toggle-icon" id="toggleIcon">▼</span>
+                </div>
+                <div class="detections-list" id="detectionsList"></div>
+            </div>
+
+        </section>
+
+        <!-- Footer -->
+        <footer class="footer">
+            <p>Powered by <strong>YOLOv8x</strong> • Built with Flask & OpenCV • Vehicle Detection AI</p>
+        </footer>
+
+    </div>
+
+    <script>
+        /* ═══════════════════════════════════════════════════════════════
+           Vehicle Detector Counter — Frontend Logic
+           ═══════════════════════════════════════════════════════════════ */
+
+        const uploadZone = document.getElementById('uploadZone');
