@@ -448,3 +448,392 @@ body::after {
     font-size: 2rem;
     margin-bottom: 12px;
     display: block;
+}
+
+.count-card-label {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    font-weight: 500;
+    margin-bottom: 4px;
+}
+
+.count-card-value {
+    font-size: 2.2rem;
+    font-weight: 800;
+    font-family: 'JetBrains Mono', monospace;
+    letter-spacing: -1px;
+}
+
+.count-card.four-wheeler .count-card-value {
+    color: var(--accent-emerald);
+}
+
+.count-card.two-wheeler .count-card-value {
+    color: var(--accent-orange);
+}
+
+.count-card.three-wheeler .count-card-value {
+    color: #facc15;
+}
+
+.count-card.heavy .count-card-value {
+    color: var(--accent-cyan);
+}
+
+.count-card.ambulance .count-card-value {
+    color: var(--accent-red);
+}
+
+.count-card.total .count-card-value {
+    background: var(--gradient-hero);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+}
+
+.count-card.three-wheeler::before {
+    background: #facc15;
+}
+
+.count-card.heavy::before {
+    background: var(--accent-cyan);
+}
+
+.count-card-detail {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-top: 6px;
+    line-height: 1.4;
+    font-weight: 400;
+}
+
+/* ─── Ambulance Alert ─────────────────────────────────────────────── */
+.ambulance-alert {
+    display: none;
+    background: rgba(239, 68, 68, 0.08);
+    border: 1px solid rgba(239, 68, 68, 0.25);
+    border-radius: var(--radius-md);
+    padding: 16px 24px;
+    margin-bottom: 24px;
+    animation: alertPulse 2s ease-in-out infinite;
+}
+
+.ambulance-alert.active {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+@keyframes alertPulse {
+
+    0%,
+    100% {
+        box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.2);
+    }
+
+    50% {
+        box-shadow: 0 0 20px 5px rgba(239, 68, 68, 0.15);
+    }
+}
+
+.ambulance-alert .alert-icon {
+    font-size: 1.8rem;
+    animation: siren 1s ease-in-out infinite;
+}
+
+@keyframes siren {
+
+    0%,
+    100% {
+        transform: rotate(-5deg);
+    }
+
+    50% {
+        transform: rotate(5deg);
+    }
+}
+
+.ambulance-alert .alert-text {
+    font-weight: 600;
+    color: var(--accent-red);
+    font-size: 1rem;
+}
+
+.ambulance-alert .alert-sub {
+    font-size: 0.85rem;
+    color: rgba(239, 68, 68, 0.7);
+}
+
+/* ─── Result Media ────────────────────────────────────────────────── */
+.result-media-container {
+    background: var(--bg-card);
+    border: 1px solid var(--border-glass);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    backdrop-filter: blur(20px);
+}
+
+.result-media-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border-glass);
+}
+
+.result-media-header h3 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.download-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--accent-blue);
+    color: white;
+    border: none;
+    padding: 8px 16px;
+    border-radius: var(--radius-sm);
+    font-size: 0.85rem;
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: none;
+    transition: all var(--transition-fast);
+    font-family: 'Inter', sans-serif;
+}
+
+.download-btn:hover {
+    background: #2563eb;
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(59, 130, 246, 0.3);
+}
+
+.result-media {
+    width: 100%;
+    display: block;
+    max-height: 70vh;
+    object-fit: contain;
+    background: #000;
+}
+
+/* ─── Detection Details ───────────────────────────────────────────── */
+.detections-panel {
+    margin-top: 24px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-glass);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    backdrop-filter: blur(20px);
+}
+
+.detections-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border-glass);
+    cursor: pointer;
+    transition: background var(--transition-fast);
+}
+
+.detections-header:hover {
+    background: var(--bg-glass);
+}
+
+.detections-header h3 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.toggle-icon {
+    transition: transform var(--transition-normal);
+    font-size: 1.2rem;
+}
+
+.toggle-icon.open {
+    transform: rotate(180deg);
+}
+
+.detections-list {
+    display: none;
+    padding: 8px;
+    max-height: 400px;
+    overflow-y: auto;
+}
+
+.detections-list.open {
+    display: block;
+}
+
+.detection-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-radius: var(--radius-sm);
+    transition: background var(--transition-fast);
+}
+
+.detection-item:hover {
+    background: var(--bg-glass);
+}
+
+.detection-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.detection-dot.four-wheeler {
+    background: var(--accent-emerald);
+}
+
+.detection-dot.two-wheeler {
+    background: var(--accent-orange);
+}
+
+.detection-dot.ambulance {
+    background: var(--accent-red);
+}
+
+.detection-label {
+    font-size: 0.85rem;
+    font-weight: 500;
+    flex: 1;
+}
+
+.detection-conf {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+.detection-category {
+    font-size: 0.75rem;
+    padding: 2px 10px;
+    border-radius: 100px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+}
+
+.detection-category.four-wheeler {
+    background: rgba(16, 185, 129, 0.1);
+    color: var(--accent-emerald);
+    border: 1px solid rgba(16, 185, 129, 0.2);
+}
+
+.detection-category.two-wheeler {
+    background: rgba(245, 158, 11, 0.1);
+    color: var(--accent-orange);
+    border: 1px solid rgba(245, 158, 11, 0.2);
+}
+
+.detection-category.ambulance {
+    background: rgba(239, 68, 68, 0.1);
+    color: var(--accent-red);
+    border: 1px solid rgba(239, 68, 68, 0.2);
+}
+
+/* ─── New Upload Button ───────────────────────────────────────────── */
+.new-upload-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-glass);
+    padding: 10px 20px;
+    border-radius: var(--radius-sm);
+    font-size: 0.9rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+    font-family: 'Inter', sans-serif;
+}
+
+.new-upload-btn:hover {
+    border-color: var(--accent-blue);
+    color: var(--accent-blue);
+    background: rgba(59, 130, 246, 0.05);
+}
+
+/* ─── Footer ──────────────────────────────────────────────────────── */
+.footer {
+    text-align: center;
+    padding: 30px 0 40px;
+    border-top: 1px solid var(--border-glass);
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.footer a {
+    color: var(--accent-blue);
+    text-decoration: none;
+}
+
+/* ─── Scrollbar ───────────────────────────────────────────────────── */
+::-webkit-scrollbar {
+    width: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.2);
+}
+
+/* ─── Responsive ──────────────────────────────────────────────────── */
+@media (max-width: 768px) {
+    .header h1 {
+        font-size: 1.8rem;
+    }
+
+    .upload-zone {
+        padding: 40px 20px;
+    }
+
+    .counts-grid {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    .results-header {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+
+    .count-card-value {
+        font-size: 1.8rem;
+    }
+}
+
+@media (max-width: 480px) {
+    .counts-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .header h1 {
+        font-size: 1.5rem;
+    }
+
+    .container {
+        padding: 0 16px;
+    }
+}
