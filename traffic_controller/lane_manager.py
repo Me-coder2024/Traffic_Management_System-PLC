@@ -85,3 +85,27 @@ class LaneManager:
             self._last_decision = {}
 
     # ── Internal ──────────────────────────────────────────────────────
+
+    def _compute_priorities(self) -> dict:
+        """
+        Step 1: Weighted priority score
+        Step 2: Starvation guard
+        """
+        now = time.time()
+        priorities = {}
+
+        for lane in LANES:
+            count   = self.store.lane_counts[lane]
+            wait    = self.store.wait_time[lane]
+            # Recency penalty: seconds since last release (higher = less recent = lower penalty)
+            # We invert: penalty is large when lane was JUST released (small elapsed time)
+            elapsed_since_release = now - self.store.last_released[lane]
+            # Recency penalty decreases as time passes — lanes released long ago get less penalty
+            recency_penalty = max(0.0, 120.0 - elapsed_since_release)
+
+            score = (count * W_COUNT) + (wait * W_WAIT) - (recency_penalty * W_RECENCY)
+            priorities[lane] = score
+
+        # Step 2: starvation guard
+        priorities = apply_starvation_guard(priorities, self.store.wait_time)
+        return priorities
