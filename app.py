@@ -436,3 +436,291 @@ def sahi_detect(frame, conf_threshold=0.12):
 
     return merged
 
+# ─── Vehicle Detection Core ──────────────────────────────────────────────────
+
+def detect_vehicles(frame, conf_threshold=0.12, use_sahi=True, precalculated_detections=None):
+    """
+    Detect vehicles in a frame using YOLOv8 with SAHI tiled inference.
+    Returns: annotated_frame, counts dict (per specific type), detections list
+    """
+    if precalculated_detections is not None:
+        detections = precalculated_detections
+    elif use_sahi:
+        detections = sahi_detect(frame, conf_threshold=conf_threshold)
+    else:
+        # Changed 1280 to 640 for faster video frame processing while preserving overall visual accuracy
+        detections = run_yolo_on_region(frame, conf_threshold, imgsz=640)
+
+    # Count per specific vehicle type
+    type_counts = {}
+    annotated = frame.copy()
+
+    for det in detections:
+        vtype = det['category']
+        label = det['label']
+        conf = det['confidence']
+        x1, y1, x2, y2 = det['bbox']
+
+        # Clamp to frame bounds
+        x1 = max(0, x1)
+        y1 = max(0, y1)
+        x2 = min(frame.shape[1], x2)
+        y2 = min(frame.shape[0], y2)
+
+        type_counts[vtype] = type_counts.get(vtype, 0) + 1
+        color = COLORS.get(vtype, (150, 150, 150))
+
+        # Apply blur to 2-wheelers (minor vehicles)
+        if vtype in ('Motorcycle', 'Bicycle'):
+            pad = 10
+            by1, by2 = max(0, y1 - pad), min(frame.shape[0], y2 + pad)
+            bx1, bx2 = max(0, x1 - pad), min(frame.shape[1], x2 + pad)
+            roi = annotated[by1:by2, bx1:bx2]
+            if roi.size > 0:
+                blurred_roi = cv2.GaussianBlur(roi, (51, 51), 30)
+                annotated[by1:by2, bx1:bx2] = blurred_roi
+
+        # Draw bounding box
+        thickness = 3 if vtype == 'Ambulance' else 2
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, thickness)
+
+        # Draw label background
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        cv2.rectangle(annotated, (x1, y1 - th - 8), (x1 + tw + 8, y1), color, -1)
+        cv2.putText(annotated, label, (x1 + 4, y1 - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+
+        # Special ambulance marker
+        if vtype == 'Ambulance':
+            cv2.rectangle(annotated, (x1 - 3, y1 - 3), (x2 + 3, y2 + 3), (0, 0, 255), 3)
+            cv2.putText(annotated, "!! AMBULANCE !!", (x1, y1 - 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+
+    # ── Draw detailed summary panel ──
+    total_vehicles = sum(type_counts.values())
+    # Calculate panel height
+    line_count = 2  # Title + total line
+    for group_name, group_types in CATEGORY_GROUPS.items():
+        group_total = sum(type_counts.get(t, 0) for t in group_types)
+        if group_total > 0:
+            line_count += 1  # Group header
+            for t in group_types:
+                if type_counts.get(t, 0) > 0:
+                    line_count += 1  # Sub-type line
+
+    panel_h = 15 + line_count * 26
+    panel_w = 300
+    # Semi-transparent background
+    overlay = annotated.copy()
+    cv2.rectangle(overlay, (5, 5), (panel_w, panel_h), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.75, annotated, 0.25, 0, annotated)
+    cv2.rectangle(annotated, (5, 5), (panel_w, panel_h), (80, 80, 80), 1)
+
+    y_off = 28
+    cv2.putText(annotated, "Vehicle Detection Summary", (12, y_off),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    y_off += 26
+    cv2.putText(annotated, f"TOTAL: {total_vehicles}", (12, y_off),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+    y_off += 26
+
+    for group_name, group_types in CATEGORY_GROUPS.items():
+        group_total = sum(type_counts.get(t, 0) for t in group_types)
+        if group_total > 0:
+            cv2.putText(annotated, f"{group_name}: {group_total}", (12, y_off),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 2)
+            y_off += 24
+            for t in group_types:
+                cnt = type_counts.get(t, 0)
+                if cnt > 0:
+                    c = COLORS.get(t, (150, 150, 150))
+                    cv2.putText(annotated, f"  {t}: {cnt}", (20, y_off),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.50, c, 1)
+                    y_off += 22
+
+    # Build grouped counts for the API response
+    grouped_counts = {}
+    for group_name, group_types in CATEGORY_GROUPS.items():
+        grouped_counts[group_name] = sum(type_counts.get(t, 0) for t in group_types)
+    grouped_counts['detail'] = type_counts
+
+    return annotated, grouped_counts, detections
+
+
+# ─── Image Processing ────────────────────────────────────────────────────────
+
+def process_image(filepath):
+    """Process a single image for vehicle detection."""
+    frame = cv2.imread(filepath)
+    if frame is None:
+        # Try with PIL for formats like AVIF
+        try:
+            pil_img = Image.open(filepath).convert('RGB')
+            frame = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        except Exception as e:
+            return None, None, f"Could not read image: {str(e)}"
+
+    # Resize extremely large images to speed up processing
+    h, w = frame.shape[:2]
+    max_dim = 1920
+    if w > max_dim or h > max_dim:
+        scale = max_dim / max(w, h)
+        frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+
+    annotated, counts, detections = detect_vehicles(frame)
+
+    # Save result
+    result_filename = f"result_{uuid.uuid4().hex[:8]}.jpg"
+    result_path = os.path.join(RESULTS_FOLDER, result_filename)
+    cv2.imwrite(result_path, annotated, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+    return result_filename, counts, detections
+
+
+# ─── Video Processing ────────────────────────────────────────────────────────
+
+def process_video(filepath):
+    """Process a video for vehicle detection frame by frame."""
+    cap = cv2.VideoCapture(filepath)
+    if not cap.isOpened():
+        return None, None, "Could not open video file"
+
+    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    # Resize target dimensions if too large to speed up processing
+    max_dim = 1920
+    if width > max_dim or height > max_dim:
+        scale = max_dim / max(width, height)
+        out_w, out_h = int(width * scale), int(height * scale)
+    else:
+        out_w, out_h = width, height
+
+    result_filename = f"result_{uuid.uuid4().hex[:8]}.mp4"
+    result_path = os.path.join(RESULTS_FOLDER, result_filename)
+
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(result_path, fourcc, fps, (out_w, out_h))
+
+    total_counts = {}
+    frame_count = 0
+    # Process ~5 frames per second for major speedup without flickering
+    process_every_n = max(1, fps // 5)
+
+    last_detections = []
+    last_counts = {}
+
+    print(f"[INFO] Processing video: {total_frames} frames at {fps} FPS")
+
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        # Resize video frame if too large
+        if frame.shape[1] > max_dim or frame.shape[0] > max_dim:
+            scale = max_dim / max(frame.shape[1], frame.shape[0])
+            frame = cv2.resize(frame, (int(frame.shape[1] * scale), int(frame.shape[0] * scale)))
+
+        frame_count += 1
+
+        # Process every Nth frame for speed, reuse last annotations to drop flickering
+        if frame_count % process_every_n == 0 or frame_count == 1:
+            annotated, counts, detections = detect_vehicles(frame, use_sahi=False)
+            last_detections = detections
+            last_counts = counts
+            # Track max counts per group
+            for key, val in counts.items():
+                if key != 'detail' and isinstance(val, int):
+                    total_counts[key] = max(total_counts.get(key, 0), val)
+        else:
+            annotated, _, _ = detect_vehicles(frame, use_sahi=False, precalculated_detections=last_detections)
+
+        out.write(annotated)
+
+        if frame_count % 100 == 0:
+            print(f"[INFO] Processed {frame_count}/{total_frames} frames")
+
+    cap.release()
+    out.release()
+
+    print(f"[INFO] Video processing complete. Total frames: {frame_count}")
+
+    return result_filename, total_counts, f"Processed {frame_count} frames"
+
+
+# ─── Legacy single-stream Live Camera Backend (kept for index.html) ──────────
+
+live_counts_data = {'counts': {}, 'total_vehicles': 0, 'ambulance_detected': False}
+live_active = False
+live_lock = threading.Lock()
+
+def generate_live_frames(source):
+    global live_counts_data, live_active
+    if str(source).isdigit():
+        source = int(source)
+    cap = cv2.VideoCapture(source)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        with live_lock:
+            live_active = False
+        return
+    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
+    process_every_n = max(1, fps // 5)
+    frame_count = 0
+    last_detections = []
+    while live_active and cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+        h, w = frame.shape[:2]
+        if w > 1280 or h > 1280:
+            scale = 1280 / max(w, h)
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+        frame_count += 1
+        if frame_count % process_every_n == 0 or frame_count == 1:
+            annotated, counts, detections = detect_vehicles(frame, use_sahi=False)
+            last_detections = detections
+            with live_lock:
+                live_counts_data['counts'] = counts
+                live_counts_data['total_vehicles'] = sum(v for k, v in counts.items() if k != 'detail' and isinstance(v, int))
+                live_counts_data['ambulance_detected'] = counts.get('Emergency', 0) > 0
+        else:
+            annotated, _, _ = detect_vehicles(frame, use_sahi=False, precalculated_detections=last_detections)
+        ret2, buffer = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if ret2:
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+    cap.release()
+
+@app.route('/api/start_live', methods=['POST'])
+def start_live():
+    global live_active, live_counts_data
+    data = request.json or {}
+    source = data.get('source', 0)
+    with live_lock:
+        live_active = True
+        live_counts_data = {'counts': {}, 'total_vehicles': 0, 'ambulance_detected': False}
+    app.config['LIVE_SOURCE'] = source
+    return jsonify({'success': True})
+
+@app.route('/api/stop_live', methods=['POST'])
+def stop_live():
+    global live_active
+    with live_lock:
+        live_active = False
+    return jsonify({'success': True})
+
+@app.route('/live_feed')
+def live_feed():
+    source = app.config.get('LIVE_SOURCE', 0)
+    return Response(generate_live_frames(source), mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/api/live_counts')
+def live_counts():
+    with live_lock:
+        return jsonify(live_counts_data)
+
+
