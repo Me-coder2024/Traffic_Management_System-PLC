@@ -48,3 +48,40 @@ class LaneManager:
               timestamp: int
             }
         """
+        with self._lock:
+            priorities   = self._compute_priorities()
+            release_lane = max(priorities, key=priorities.get)
+            green_secs   = calculate_green_time(release_lane, self.store.lane_counts)
+
+            # Pre-compute green times for all lanes for the UI
+            all_green = {
+                lane: calculate_green_time(lane, self.store.lane_counts)
+                for lane in LANES
+            }
+
+            decision = {
+                'release_lane':    release_lane,
+                'green_seconds':   green_secs,
+                'all_priorities':  {l: int(round(v)) for l, v in priorities.items()},
+                'all_green_times': all_green,
+                'lane_counts':     dict(self.store.lane_counts),
+                'wait_times':      dict(self.store.wait_time),
+                'timestamp':       int(time.time()),
+            }
+            self._last_decision = decision
+
+            # Auto-commit: update state so next call reflects the release
+            self.store.record_release(release_lane, green_secs)
+
+            return decision
+
+    def get_last_decision(self) -> dict:
+        with self._lock:
+            return dict(self._last_decision)
+
+    def reset(self):
+        with self._lock:
+            self.store.reset()
+            self._last_decision = {}
+
+    # ── Internal ──────────────────────────────────────────────────────
