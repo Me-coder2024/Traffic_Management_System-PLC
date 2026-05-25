@@ -220,3 +220,288 @@
         }
 
         /* ── Manual count input ── */
+        .manual-panel {
+            background: var(--bg-card);
+            border: 1px solid var(--border-glass);
+            border-radius: 16px;
+            padding: 20px 24px;
+            margin-bottom: 28px;
+            backdrop-filter: blur(20px);
+        }
+        .manual-panel h3 { font-size: 0.95rem; font-weight: 600; margin-bottom: 14px; }
+        .manual-inputs {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 12px;
+            margin-bottom: 14px;
+        }
+        @media (max-width: 600px) { .manual-inputs { grid-template-columns: repeat(2,1fr); } }
+        .manual-input-group label {
+            display: block;
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            margin-bottom: 4px;
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+        }
+        .manual-input-group input {
+            width: 100%;
+            padding: 8px 12px;
+            border-radius: 8px;
+            border: 1px solid var(--border-glass);
+            background: rgba(255,255,255,0.04);
+            color: #fff;
+            font-size: 1rem;
+            font-family: 'JetBrains Mono', monospace;
+        }
+        .push-btn {
+            padding: 10px 24px;
+            border-radius: 8px;
+            border: none;
+            background: var(--accent-blue);
+            color: #fff;
+            font-size: 0.9rem;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: 'Inter', sans-serif;
+            transition: all 0.2s;
+        }
+        .push-btn:hover { background: #2563eb; transform: translateY(-1px); }
+
+        /* ── Per-Lane Control Styles ── */
+        .lane-preview-container {
+            width: 100%;
+            aspect-ratio: 16/9;
+            background: rgba(0, 0, 0, 0.4);
+            border-radius: 12px;
+            border: 1px solid var(--border-glass);
+            margin: 14px 0;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            position: relative;
+        }
+        .lane-preview-img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .lane-preview-placeholder {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 8px;
+            color: var(--text-muted);
+            font-size: 0.85rem;
+            z-index: 1;
+        }
+        .lane-preview-placeholder svg {
+            width: 36px;
+            height: 36px;
+            stroke: var(--text-muted);
+            fill: none;
+            stroke-width: 1.5;
+        }
+        .lane-controls {
+            background: rgba(255, 255, 255, 0.02);
+            border: 1px solid var(--border-glass);
+            border-radius: 12px;
+            padding: 12px;
+            margin-bottom: 14px;
+        }
+        .control-tabs {
+            display: flex;
+            gap: 6px;
+            margin-bottom: 10px;
+        }
+        .control-tab {
+            flex: 1;
+            padding: 6px 10px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            border-radius: 6px;
+            border: 1px solid var(--border-glass);
+            background: rgba(255, 255, 255, 0.02);
+            color: var(--text-secondary);
+            cursor: pointer;
+            transition: all 0.2s;
+            text-align: center;
+        }
+        .control-tab:hover {
+            color: #fff;
+            background: rgba(255, 255, 255, 0.05);
+        }
+        .control-tab.active {
+            background: var(--accent-blue);
+            color: #fff;
+            border-color: var(--accent-blue);
+        }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
+        .upload-input-wrap {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .file-label {
+            flex: 1;
+            padding: 6px 10px;
+            font-size: 0.78rem;
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid var(--border-glass);
+            border-radius: 6px;
+            cursor: pointer;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            color: var(--text-secondary);
+            text-align: center;
+        }
+        .file-label:hover {
+            background: rgba(255, 255, 255, 0.08);
+            color: #fff;
+        }
+        .action-btn {
+            padding: 6px 12px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            border-radius: 6px;
+            border: none;
+            background: var(--accent-cyan);
+            color: #000;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .action-btn:hover {
+            background: #22d3ee;
+            transform: translateY(-1px);
+        }
+        .action-btn.btn-stop {
+            background: var(--accent-red);
+            color: #fff;
+            width: 100%;
+            padding: 8px;
+            margin-top: 8px;
+        }
+        .action-btn.btn-stop:hover {
+            background: #f87171;
+        }
+        .live-input-wrap {
+            display: flex;
+            gap: 8px;
+        }
+        .live-source-input {
+            flex: 1;
+            padding: 6px 10px;
+            font-size: 0.78rem;
+            border-radius: 6px;
+            border: 1px solid var(--border-glass);
+            background: rgba(0, 0, 0, 0.2);
+            color: #fff;
+            font-family: 'JetBrains Mono', monospace;
+        }
+        .status-badge {
+            font-size: 0.72rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            padding: 2px 8px;
+            border-radius: 4px;
+            display: inline-block;
+        }
+        .status-badge.idle {
+            background: rgba(255, 255, 255, 0.06);
+            color: var(--text-muted);
+        }
+        .status-badge.processing {
+            background: rgba(245, 158, 11, 0.15);
+            color: #fbbf24;
+        }
+        .status-badge.streaming {
+            background: rgba(16, 185, 129, 0.15);
+            color: #34d399;
+        }
+        .status-badge.done {
+            background: rgba(59, 130, 246, 0.15);
+            color: #60a5fa;
+        }
+        .status-badge.error {
+            background: rgba(239, 68, 68, 0.15);
+            color: #f87171;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+
+    <div class="dash-header">
+        <div class="header-badge"><span class="dot"></span> Smart Signal Controller</div>
+        <h1>🚦 Traffic Signal Dashboard</h1>
+        <p>4-lane adaptive signal control — polls every 2 seconds</p>
+    </div>
+
+    <div class="nav-bar">
+        <a href="/" class="nav-btn">← Detector</a>
+        <a href="/dashboard" class="nav-btn active">🚦 Dashboard</a>
+    </div>
+
+    <!-- Status Bar -->
+    <div class="status-panel">
+        <div class="status-item">
+            <div class="status-value status-active" id="activeLane">—</div>
+            <div class="status-label">Active Lane</div>
+        </div>
+        <div class="status-item">
+            <div class="status-value" id="greenSecsDisplay" style="color:#4ade80;">—</div>
+            <div class="status-label">Green Time (s)</div>
+        </div>
+        <div class="status-item">
+            <div class="status-value status-total" id="totalVehicles">0</div>
+            <div class="status-label">Total Vehicles</div>
+        </div>
+        <div class="status-item">
+            <div class="status-value" id="decisionCount" style="color:#a78bfa;">0</div>
+            <div class="status-label">Decisions Made</div>
+        </div>
+        <div class="live-indicator">
+            <div class="live-dot"></div>
+            LIVE
+        </div>
+    </div>
+
+    <!-- Lane Cards -->
+    <div class="lanes-grid" id="lanesGrid">
+        <!-- Rendered by JS -->
+    </div>
+
+    <!-- Manual Count Push -->
+    <div class="manual-panel">
+        <h3>🔢 Push Manual Counts (simulate YOLO input)</h3>
+        <div class="manual-inputs">
+            <div class="manual-input-group">
+                <label>Lane 1</label>
+                <input type="number" id="inp_L1" value="5" min="0" max="999">
+            </div>
+            <div class="manual-input-group">
+                <label>Lane 2</label>
+                <input type="number" id="inp_L2" value="12" min="0" max="999">
+            </div>
+            <div class="manual-input-group">
+                <label>Lane 3</label>
+                <input type="number" id="inp_L3" value="3" min="0" max="999">
+            </div>
+            <div class="manual-input-group">
+                <label>Lane 4</label>
+                <input type="number" id="inp_L4" value="8" min="0" max="999">
+            </div>
+        </div>
+        <button class="push-btn" id="pushBtn">Push Counts & Decide</button>
+    </div>
+
+</div>
+
