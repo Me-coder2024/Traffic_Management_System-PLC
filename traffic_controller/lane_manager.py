@@ -22,3 +22,29 @@ W_WAIT    = 0.35
 W_RECENCY = 0.15
 
 
+class LaneManager:
+    def __init__(self):
+        self.store = StateStore()
+        self._lock = threading.Lock()
+        self._last_decision: dict = {}
+
+    # ── Public API ────────────────────────────────────────────────────
+
+    def update(self, counts: dict):
+        """Push fresh vehicle counts from the YOLO detector."""
+        with self._lock:
+            self.store.update_counts(counts)
+
+    def decide(self) -> dict:
+        """
+        Compute and return the next release decision.
+        Does NOT auto-advance state — call confirm_release() to commit.
+        Returns:
+            {
+              release_lane: str,
+              green_seconds: int,
+              all_priorities: {L1..L4: int},
+              all_green_times: {L1..L4: int},
+              timestamp: int
+            }
+        """
