@@ -724,3 +724,379 @@ def live_counts():
         return jsonify(live_counts_data)
 
 
+# ─── Per-Lane State ───────────────────────────────────────────────────────────
+
+VALID_LANES = {'L1', 'L2', 'L3', 'L4'}
+
+# Per-lane state dict — one entry per lane
+lane_feed_state = {
+    lane: {
+        'active':        False,
+        'mode':          None,       # 'video' | 'live'
+        'vehicle_count': 0,
+        'status':        'idle',     # 'idle' | 'processing' | 'streaming' | 'done' | 'error'
+        'error':         None,
+        'latest_frame':  None,       # JPEG bytes of latest annotated frame
+        'lock':          threading.Lock(),
+        'thread':        None,
+    }
+    for lane in VALID_LANES
+}
+
+
+def _count_vehicles_in_frame(frame):
+    """Run YOLO on a single frame, return (annotated_frame, total_vehicle_count)."""
+    annotated, counts, _ = detect_vehicles(frame, use_sahi=False)
+    total = sum(v for k, v in counts.items() if k != 'detail' and isinstance(v, int))
+    return annotated, total
+
+
+def _push_lane_count(lane_id, count):
+    """Push a single lane's count into the traffic controller."""
+    try:
+        from traffic_controller import get_lane_manager
+        get_lane_manager().update({lane_id: count})
+    except Exception:
+        pass
+
+
+def _lane_video_worker(lane_id, filepath):
+    """Background thread: process a video file for one lane."""
+    state = lane_feed_state[lane_id]
+    cap = cv2.VideoCapture(filepath)
+    if not cap.isOpened():
+        with state['lock']:
+            state['status'] = 'error'
+            state['error'] = 'Could not open video file'
+            state['active'] = False
+        return
+
+    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
+    process_every_n = max(1, fps // 5)
+    frame_count = 0
+    last_detections = []
+    current_count = 0
+
+    with state['lock']:
+        state['status'] = 'processing'
+
+    while cap.isOpened():
+        with state['lock']:
+            if not state['active']:
+                break
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        h, w = frame.shape[:2]
+        if w > 1280 or h > 1280:
+            scale = 1280 / max(w, h)
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+
+        frame_count += 1
+        if frame_count % process_every_n == 0 or frame_count == 1:
+            annotated, count = _count_vehicles_in_frame(frame)
+            current_count = count
+            _push_lane_count(lane_id, current_count)
+            ret2, buf = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            with state['lock']:
+                state['vehicle_count'] = current_count
+                if ret2:
+                    state['latest_frame'] = buf.tobytes()
+        else:
+            # Reuse last frame bytes — no re-encode needed
+            pass
+
+    cap.release()
+    try:
+        os.remove(filepath)
+    except Exception:
+        pass
+
+    with state['lock']:
+        state['active'] = False
+        state['status'] = 'done'
+
+
+def _lane_live_worker(lane_id, source):
+    """Background thread: stream a live camera/RTSP source for one lane."""
+    state = lane_feed_state[lane_id]
+    if str(source).isdigit():
+        source = int(source)
+
+    cap = cv2.VideoCapture(source)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        with state['lock']:
+            state['status'] = 'error'
+            state['error'] = f'Could not open source: {source}'
+            state['active'] = False
+        return
+
+    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
+    process_every_n = max(1, fps // 5)
+    frame_count = 0
+    last_detections = []
+
+    with state['lock']:
+        state['status'] = 'streaming'
+
+    while cap.isOpened():
+        with state['lock']:
+            if not state['active']:
+                break
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        h, w = frame.shape[:2]
+        if w > 1280 or h > 1280:
+            scale = 1280 / max(w, h)
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+
+        frame_count += 1
+        if frame_count % process_every_n == 0 or frame_count == 1:
+            annotated, count = _count_vehicles_in_frame(frame)
+            _push_lane_count(lane_id, count)
+            ret2, buf = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            with state['lock']:
+                state['vehicle_count'] = count
+                if ret2:
+                    state['latest_frame'] = buf.tobytes()
+
+    cap.release()
+    with state['lock']:
+        state['active'] = False
+        state['status'] = 'idle'
+
+
+def _mjpeg_generator(lane_id):
+    """Yield MJPEG frames from a lane's latest_frame buffer."""
+    state = lane_feed_state[lane_id]
+    # Blank placeholder frame
+    blank = np.zeros((240, 320, 3), dtype=np.uint8)
+    cv2.putText(blank, 'No feed', (90, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (100, 100, 100), 2)
+    _, blank_buf = cv2.imencode('.jpg', blank)
+    blank_bytes = blank_buf.tobytes()
+
+    while True:
+        with state['lock']:
+            frame_bytes = state['latest_frame']
+        data = frame_bytes if frame_bytes else blank_bytes
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' + data + b'\r\n')
+        time.sleep(0.1)   # ~10 fps for preview
+
+
+# ─── Per-Lane API Routes ──────────────────────────────────────────────────────
+
+@app.route('/api/lane/<lane_id>/upload', methods=['POST'])
+def lane_upload(lane_id):
+    if lane_id not in VALID_LANES:
+        return jsonify({'error': 'Invalid lane'}), 400
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file'}), 400
+
+    file = request.files['file']
+    ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        return jsonify({'error': f'Unsupported type: .{ext}. Upload a video file.'}), 400
+
+    # Stop any existing processing for this lane
+    state = lane_feed_state[lane_id]
+    with state['lock']:
+        state['active'] = False
+
+    upload_filename = f"lane_{lane_id}_{uuid.uuid4().hex[:8]}.{ext}"
+    upload_path = os.path.join(UPLOAD_FOLDER, upload_filename)
+    file.save(upload_path)
+
+    with state['lock']:
+        state['active'] = True
+        state['mode'] = 'video'
+        state['vehicle_count'] = 0
+        state['latest_frame'] = None
+        state['error'] = None
+        state['status'] = 'processing'
+
+    t = threading.Thread(target=_lane_video_worker, args=(lane_id, upload_path), daemon=True)
+    with state['lock']:
+        state['thread'] = t
+    t.start()
+
+    return jsonify({'success': True, 'lane': lane_id, 'mode': 'video'})
+
+
+@app.route('/api/lane/<lane_id>/start_live', methods=['POST'])
+def lane_start_live(lane_id):
+    if lane_id not in VALID_LANES:
+        return jsonify({'error': 'Invalid lane'}), 400
+
+    data = request.get_json(silent=True) or {}
+    source = data.get('source', '0')
+
+    state = lane_feed_state[lane_id]
+    with state['lock']:
+        state['active'] = False   # signal old thread to stop
+
+    with state['lock']:
+        state['active'] = True
+        state['mode'] = 'live'
+        state['vehicle_count'] = 0
+        state['latest_frame'] = None
+        state['error'] = None
+        state['status'] = 'streaming'
+
+    t = threading.Thread(target=_lane_live_worker, args=(lane_id, source), daemon=True)
+    with state['lock']:
+        state['thread'] = t
+    t.start()
+
+    return jsonify({'success': True, 'lane': lane_id, 'mode': 'live', 'source': source})
+
+
+@app.route('/api/lane/<lane_id>/stop', methods=['POST'])
+def lane_stop(lane_id):
+    if lane_id not in VALID_LANES:
+        return jsonify({'error': 'Invalid lane'}), 400
+    state = lane_feed_state[lane_id]
+    with state['lock']:
+        state['active'] = False
+        state['status'] = 'idle'
+        state['latest_frame'] = None
+    _push_lane_count(lane_id, 0)
+    return jsonify({'success': True, 'lane': lane_id})
+
+
+@app.route('/api/lane/<lane_id>/feed')
+def lane_feed(lane_id):
+    if lane_id not in VALID_LANES:
+        return jsonify({'error': 'Invalid lane'}), 400
+    return Response(_mjpeg_generator(lane_id),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+
+
+@app.route('/api/lane/<lane_id>/counts')
+def lane_counts(lane_id):
+    if lane_id not in VALID_LANES:
+        return jsonify({'error': 'Invalid lane'}), 400
+    state = lane_feed_state[lane_id]
+    with state['lock']:
+        return jsonify({
+            'lane':          lane_id,
+            'vehicle_count': state['vehicle_count'],
+            'status':        state['status'],
+            'mode':          state['mode'],
+            'error':         state['error'],
+        })
+
+
+@app.route('/api/lane/all_counts')
+def lane_all_counts():
+    """Return counts + status for all 4 lanes in one call."""
+    result = {}
+    for lane_id, state in lane_feed_state.items():
+        with state['lock']:
+            result[lane_id] = {
+                'vehicle_count': state['vehicle_count'],
+                'status':        state['status'],
+                'mode':          state['mode'],
+                'error':         state['error'],
+            }
+    return jsonify(result)
+
+
+# ─── API Routes ──────────────────────────────────────────────────────────────
+
+@app.route('/')
+def index():
+    """Serve the main page."""
+    return render_template('index.html')
+
+
+@app.route('/dashboard')
+def dashboard():
+    """Serve the smart traffic signal dashboard."""
+    return render_template('dashboard.html')
+
+
+@app.errorhandler(Exception)
+def handle_exception(e):
+    """Return JSON for all unhandled exceptions so the frontend never gets HTML."""
+    import traceback
+    return jsonify({'error': str(e), 'success': False}), 500
+
+
+@app.route('/detect', methods=['POST'])
+def detect():
+    """Handle image or video upload and detection."""
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file uploaded'}), 400
+
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({'error': 'No file selected'}), 400
+
+    ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
+
+    # Save uploaded file
+    upload_filename = f"upload_{uuid.uuid4().hex[:8]}.{ext}"
+    upload_path = os.path.join(UPLOAD_FOLDER, upload_filename)
+    file.save(upload_path)
+
+    start_time = time.time()
+
+    if ext in ALLOWED_IMAGE_EXTENSIONS:
+        result_filename, counts, detections = process_image(upload_path)
+        file_type = 'image'
+    elif ext in ALLOWED_VIDEO_EXTENSIONS:
+        result_filename, counts, detections = process_video(upload_path)
+        file_type = 'video'
+    else:
+        os.remove(upload_path)
+        return jsonify({'error': f'Unsupported file type: .{ext}'}), 400
+
+    elapsed = round(time.time() - start_time, 2)
+
+    if result_filename is None:
+        return jsonify({'error': str(detections), 'success': False}), 500
+
+    # Clean up upload
+    try:
+        os.remove(upload_path)
+    except Exception:
+        pass
+
+    # Calculate total (exclude 'detail' dict from sum)
+    total_v = sum(v for k, v in counts.items() if k != 'detail' and isinstance(v, int))
+
+    response = {
+        'success': True,
+        'file_type': file_type,
+        'result_url': f'/results/{result_filename}',
+        'counts': counts,
+        'total_vehicles': total_v,
+        'processing_time': elapsed,
+        'ambulance_detected': counts.get('Emergency', 0) > 0
+    }
+
+    if isinstance(detections, list):
+        response['detections'] = detections
+
+    return jsonify(response)
+
+
+@app.route('/results/<filename>')
+def serve_result(filename):
+    """Serve processed result files."""
+    return send_from_directory(RESULTS_FOLDER, filename)
+
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+
+if __name__ == '__main__':
+    print("=" * 60)
+    print("  Vehicle Detector Counter Application")
+    print("  Open http://localhost:5000 in your browser")
+    print("=" * 60)
+    app.run(debug=False, host='0.0.0.0', port=5000)
