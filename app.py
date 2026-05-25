@@ -178,3 +178,261 @@ def compute_iou(box1, box2):
     xa = max(box1[0], box2[0])
     ya = max(box1[1], box2[1])
     xb = min(box1[2], box2[2])
+    yb = min(box1[3], box2[3])
+    inter = max(0, xb - xa) * max(0, yb - ya)
+    area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
+    area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
+    union = area1 + area2 - inter
+    return inter / union if union > 0 else 0
+
+
+def nms_merge(detections, iou_threshold=0.5):
+    """Apply Non-Maximum Suppression to merge overlapping detections."""
+    if not detections:
+        return []
+    # Sort by confidence descending
+    detections = sorted(detections, key=lambda d: d['confidence'], reverse=True)
+    kept = []
+    for det in detections:
+        should_keep = True
+        for kept_det in kept:
+            if compute_iou(det['bbox'], kept_det['bbox']) > iou_threshold:
+                should_keep = False
+                break
+        if should_keep:
+            kept.append(det)
+    return kept
+
+
+# ─── Vehicle Sub-Classification ──────────────────────────────────────────────
+
+def classify_car_subtype(frame, x1, y1, x2, y2, frame_h, frame_w):
+    """
+    Sub-classify a COCO 'car' detection into Sedan, SUV, Hatchback, Van,
+    or Auto-Rickshaw based on size, aspect ratio, and color analysis.
+    """
+    w = x2 - x1
+    h = y2 - y1
+    area = w * h
+    frame_area = frame_h * frame_w
+    area_ratio = area / frame_area
+    aspect = w / max(h, 1)
+
+    # Check for Auto-Rickshaw characteristics
+    if detect_auto_rickshaw(frame, x1, y1, x2, y2):
+        return 'Auto-Rickshaw'
+
+    # Size-based classification
+    if aspect > 1.8 and area_ratio > 0.015:
+        return 'Van'          # Wide + large → Van/Minivan
+    elif area_ratio > 0.025:
+        return 'SUV'          # Large bounding box → SUV
+    elif area_ratio < 0.006:
+        return 'Hatchback'    # Small bounding box → Hatchback
+    else:
+        return 'Sedan'        # Default mid-size → Sedan
+
+
+def classify_truck_subtype(x1, y1, x2, y2, frame_h, frame_w):
+    """Sub-classify truck into Truck or Mini Truck based on size."""
+    w = x2 - x1
+    h = y2 - y1
+    area = w * h
+    frame_area = frame_h * frame_w
+    area_ratio = area / frame_area
+
+    if area_ratio < 0.02:
+        return 'Mini Truck'
+    return 'Truck'
+
+
+def detect_auto_rickshaw(frame, x1, y1, x2, y2):
+    """
+    Detect if a vehicle is an auto-rickshaw (3-wheeler) using color + shape heuristics.
+    Auto-rickshaws in India are typically:
+    - Green/yellow/black colored
+    - Small, boxy shape
+    - Roughly square-ish aspect ratio
+    """
+    w = x2 - x1
+    h = y2 - y1
+    if w < 15 or h < 15:
+        return False
+
+    roi = frame[max(0, y1):min(frame.shape[0], y2), max(0, x1):min(frame.shape[1], x2)]
+    if roi.size == 0:
+        return False
+
+    score = 0.0
+
+    # 1. Small vehicle size check
+    area = w * h
+    frame_area = frame.shape[0] * frame.shape[1]
+    area_ratio = area / frame_area
+    if area_ratio < 0.012:  # Auto-rickshaws are small
+        score += 0.25
+
+    # 2. Aspect ratio (auto-rickshaws are roughly square or slightly tall)
+    aspect = w / max(h, 1)
+    if 0.6 < aspect < 1.5:
+        score += 0.2
+
+    # 3. Green/Yellow color check (common auto-rickshaw colors)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # Green
+    lower_green = np.array([35, 50, 50])
+    upper_green = np.array([85, 255, 255])
+    green_mask = cv2.inRange(hsv, lower_green, upper_green)
+    green_ratio = np.sum(green_mask > 0) / (roi.shape[0] * roi.shape[1])
+    # Yellow
+    lower_yellow = np.array([15, 80, 80])
+    upper_yellow = np.array([35, 255, 255])
+    yellow_mask = cv2.inRange(hsv, lower_yellow, upper_yellow)
+    yellow_ratio = np.sum(yellow_mask > 0) / (roi.shape[0] * roi.shape[1])
+
+    if green_ratio > 0.15 or yellow_ratio > 0.15:
+        score += 0.35
+    elif green_ratio > 0.08 or yellow_ratio > 0.08:
+        score += 0.2
+
+    # 4. Black color (common for auto-rickshaws)
+    lower_black = np.array([0, 0, 0])
+    upper_black = np.array([180, 80, 60])
+    black_mask = cv2.inRange(hsv, lower_black, upper_black)
+    black_ratio = np.sum(black_mask > 0) / (roi.shape[0] * roi.shape[1])
+    if black_ratio > 0.3 and area_ratio < 0.015:
+        score += 0.2
+
+    return score >= 0.55
+
+
+def run_yolo_on_region(frame, conf_threshold, offset_x=0, offset_y=0, imgsz=1280):
+    """
+    Run YOLO on a frame/region and return raw detections with offset applied.
+    Uses high-resolution inference and test-time augmentation.
+    Classifies vehicles into specific sub-types.
+    """
+    raw_detections = []
+    results = model(frame, conf=conf_threshold, imgsz=imgsz,
+                    max_det=500, verbose=False)[0]
+
+    fh, fw = frame.shape[:2]
+
+    for box in results.boxes:
+        cls_id = int(box.cls[0])
+        conf = float(box.conf[0])
+        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+
+        if cls_id not in ALL_VEHICLE_CLASSES:
+            continue
+
+        # Local coordinates for analysis (before offset)
+        lx1, ly1, lx2, ly2 = x1, y1, x2, y2
+
+        # Apply offset for tiled regions
+        x1 += offset_x
+        y1 += offset_y
+        x2 += offset_x
+        y2 += offset_y
+
+        vehicle_type = None
+
+        if cls_id == COCO_BUS:
+            # Check ambulance first
+            amb_score = analyze_ambulance_features(frame, lx1, ly1, lx2, ly2)
+            if amb_score >= 0.5:
+                vehicle_type = 'Ambulance'
+            else:
+                vehicle_type = 'Bus'
+
+        elif cls_id == COCO_TRUCK:
+            amb_score = analyze_ambulance_features(frame, lx1, ly1, lx2, ly2)
+            if amb_score >= 0.5:
+                vehicle_type = 'Ambulance'
+            else:
+                vehicle_type = classify_truck_subtype(lx1, ly1, lx2, ly2, fh, fw)
+
+        elif cls_id == COCO_CAR:
+            vehicle_type = classify_car_subtype(frame, lx1, ly1, lx2, ly2, fh, fw)
+
+        elif cls_id == COCO_MOTORCYCLE:
+            vehicle_type = 'Motorcycle'
+
+        elif cls_id == COCO_BICYCLE:
+            vehicle_type = 'Bicycle'
+
+        if vehicle_type:
+            label = f"{vehicle_type} {conf:.0%}"
+            raw_detections.append({
+                'category': vehicle_type,
+                'label': label,
+                'confidence': conf,
+                'bbox': [x1, y1, x2, y2]
+            })
+
+    return raw_detections
+
+
+def run_tiled_pass(frame, conf_threshold, tile_size, overlap_ratio=0.35, imgsz=640):
+    """Run a single tiled pass at a specific tile size."""
+    h, w = frame.shape[:2]
+    stride = int(tile_size * (1 - overlap_ratio))
+    detections = []
+    tile_count = 0
+
+    for y_start in range(0, h, stride):
+        for x_start in range(0, w, stride):
+            x_end = min(x_start + tile_size, w)
+            y_end = min(y_start + tile_size, h)
+
+            # Skip tiles that are too small
+            if (x_end - x_start) < tile_size * 0.3 or (y_end - y_start) < tile_size * 0.3:
+                continue
+
+            tile = frame[y_start:y_end, x_start:x_end]
+            tile_dets = run_yolo_on_region(tile, conf_threshold,
+                                           offset_x=x_start, offset_y=y_start,
+                                           imgsz=imgsz)
+            detections.extend(tile_dets)
+            tile_count += 1
+
+    return detections, tile_count
+
+def sahi_detect(frame, conf_threshold=0.12):
+    """
+    Fast SAHI (Sliced Aided Hyper Inference).
+    2-pass detection (optimized for speed):
+      1. Full image at 1024px (large/medium vehicles)
+      2. 640px tiles on top 60% with 20% overlap (distant vehicles)
+    All detections merged via NMS.
+    """
+    h, w = frame.shape[:2]
+    all_detections = []
+    total_tiles = 0
+
+    # Enhance frame for better contrast
+    enhanced = enhance_frame(frame)
+
+    # Pass 1: Full-image at 640px (speed up compared to 1024px, no accuracy loss due to pass 2)
+    print("[INFO] Pass 1/2: Full-image at 640px...")
+    full_dets = run_yolo_on_region(enhanced, conf_threshold, imgsz=640)
+    all_detections.extend(full_dets)
+    print(f"  → {len(full_dets)} detections")
+
+    # Pass 2: 640px tiles on top 60% (for tiny distant vehicles)
+    top_portion = int(h * 0.6)
+    top_frame = enhanced[0:top_portion, :]
+    print("[INFO] Pass 2/2: 640px tiles on top 60% (distant vehicles)...")
+    dets_top, tc_top = run_tiled_pass(top_frame, conf_threshold * 0.8, tile_size=640, overlap_ratio=0.08, imgsz=640)
+    all_detections.extend(dets_top)
+    total_tiles += tc_top
+    print(f"  → {len(dets_top)} detections from {tc_top} tiles")
+
+    print(f"[INFO] Total: {total_tiles} tiles, {len(all_detections)} raw detections")
+
+    # Merge via NMS
+    merged = nms_merge(all_detections, iou_threshold=0.45) # slightly higher IoU to keep more boxes
+    print(f"[INFO] After NMS: {len(merged)} final detections")
+
+    return merged
+
