@@ -343,3 +343,185 @@
             const el = document.getElementById(elementId);
             const duration = 800;
             const start = performance.now();
+            const from = 0;
+
+            function update(now) {
+                const progress = Math.min((now - start) / duration, 1);
+                const eased = 1 - Math.pow(1 - progress, 3); // ease-out cubic
+                el.textContent = Math.round(from + (target - from) * eased);
+                if (progress < 1) requestAnimationFrame(update);
+            }
+
+            requestAnimationFrame(update);
+        }
+
+        // ─── Render Detections ───────────────────────────────────────
+
+        function renderDetections(detections) {
+            const list = document.getElementById('detectionsList');
+            list.innerHTML = '';
+
+            detections.forEach((det, i) => {
+                const item = document.createElement('div');
+                item.className = 'detection-item';
+                item.innerHTML = `
+                <span class="detection-dot ${det.category.replace('-', '-')}"></span>
+                <span class="detection-label">#${i + 1} — ${det.label}</span>
+                <span class="detection-conf">${(det.confidence * 100).toFixed(1)}%</span>
+                <span class="detection-category ${det.category.replace('-', '-')}">${det.category}</span>
+            `;
+                list.appendChild(item);
+            });
+        }
+
+        // ─── Toggle Detections ───────────────────────────────────────
+
+        document.getElementById('detectionsToggle').addEventListener('click', () => {
+            const list = document.getElementById('detectionsList');
+            const icon = document.getElementById('toggleIcon');
+            list.classList.toggle('open');
+            icon.classList.toggle('open');
+        });
+
+        // ─── Live Camera Logic ───────────────────────────────────────
+
+        const modeUploadBtn = document.getElementById('modeUploadBtn');
+        const modeLiveBtn = document.getElementById('modeLiveBtn');
+        const liveSetupSection = document.getElementById('liveSetupSection');
+        const startLiveBtn = document.getElementById('startLiveBtn');
+        const stopLiveBtn = document.getElementById('stopLiveBtn');
+        const liveVideoFeed = document.getElementById('liveVideoFeed');
+        const cameraSource = document.getElementById('cameraSource');
+        const resultsTitle = document.getElementById('resultsTitle');
+        const mediaTitle = document.getElementById('mediaTitle');
+
+        let livePollingInterval = null;
+
+        modeUploadBtn.addEventListener('click', () => {
+             modeUploadBtn.style.background = 'var(--accent-gradient)';
+             modeUploadBtn.style.color = '#fff';
+             modeLiveBtn.style.background = 'var(--bg-card)';
+             modeLiveBtn.style.border = '1px solid var(--border-color)';
+             
+             uploadSection.style.display = 'block';
+             liveSetupSection.style.display = 'none';
+             resultsSection.classList.remove('active');
+             stopLive(); 
+        });
+
+        modeLiveBtn.addEventListener('click', () => {
+             modeLiveBtn.style.background = 'var(--accent-gradient)';
+             modeLiveBtn.style.color = '#fff';
+             modeUploadBtn.style.background = 'var(--bg-card)';
+             modeUploadBtn.style.border = '1px solid var(--border-color)';
+             
+             uploadSection.style.display = 'none';
+             liveSetupSection.style.display = 'block';
+             resultsSection.classList.remove('active');
+             stopLive();
+        });
+
+        startLiveBtn.addEventListener('click', async () => {
+             let source = cameraSource.value.trim();
+             if (source === '') {
+                 source = '0';
+             }
+             
+             startLiveBtn.textContent = 'Connecting...';
+             startLiveBtn.disabled = true;
+
+             try {
+                const res = await fetch('/api/start_live', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({source: source})
+                });
+                const data = await res.json();
+                if(data.success) {
+                    liveSetupSection.style.display = 'none';
+                    resultsSection.classList.add('active');
+                    resultsTitle.textContent = '🔴 Live Tracking Active';
+                    mediaTitle.textContent = '📹 Live Camera Feed';
+                    
+                    document.getElementById('resultImage').style.display = 'none';
+                    document.getElementById('resultVideo').style.display = 'none';
+                    liveVideoFeed.style.display = 'block';
+                    liveVideoFeed.src = `/live_feed?t=${new Date().getTime()}`;
+
+                    newUploadBtn.style.display = 'none';
+                    document.getElementById('downloadBtn').style.display = 'none';
+                    document.getElementById('timeBadge').style.display = 'none';
+                    stopLiveBtn.style.display = 'block';
+
+                    startLivePolling();
+                } else {
+                    alert('Failed to start stream');
+                }
+             } catch(err) {
+                 alert('Error starting live feed: ' + err.message);
+             }
+             startLiveBtn.textContent = 'Start Stream';
+             startLiveBtn.disabled = false;
+        });
+
+        async function stopLive() {
+             liveVideoFeed.src = '';
+             clearInterval(livePollingInterval);
+             stopLiveBtn.style.display = 'none';
+             await fetch('/api/stop_live', { method: 'POST' });
+        }
+
+        stopLiveBtn.addEventListener('click', () => {
+            stopLive();
+            resultsSection.classList.remove('active');
+            liveSetupSection.style.display = 'block';
+            resultsTitle.textContent = '📊 Detection Results';
+            mediaTitle.textContent = '🔍 Annotated Output';
+            newUploadBtn.style.display = 'block';
+            document.getElementById('downloadBtn').style.display = 'inline-block';
+            document.getElementById('timeBadge').style.display = 'inline-block';
+        });
+
+        function startLivePolling() {
+            clearInterval(livePollingInterval);
+            // reset UI before updates arrive
+            document.getElementById('countTotal').textContent = 0;
+            document.getElementById('countFourWheeler').textContent = 0;
+            document.getElementById('countTwoWheeler').textContent = 0;
+            document.getElementById('countThreeWheeler').textContent = 0;
+            document.getElementById('countHeavy').textContent = 0;
+            document.getElementById('countAmbulance').textContent = 0;
+
+            livePollingInterval = setInterval(async () => {
+                try {
+                    const res = await fetch('/api/live_counts');
+                    const data = await res.json();
+                    
+                    document.getElementById('countTotal').textContent = data.total_vehicles || 0;
+                    
+                    const counts = data.counts || {};
+                    document.getElementById('countFourWheeler').textContent = counts['4-Wheeler'] || 0;
+                    document.getElementById('countTwoWheeler').textContent = counts['2-Wheeler'] || 0;
+                    document.getElementById('countThreeWheeler').textContent = counts['3-Wheeler'] || 0;
+                    document.getElementById('countHeavy').textContent = counts['Heavy'] || 0;
+                    document.getElementById('countAmbulance').textContent = counts['Emergency'] || 0;
+
+                    const ambulanceAlert = document.getElementById('ambulanceAlert');
+                    if (data.ambulance_detected) {
+                        ambulanceAlert.classList.add('active');
+                    } else {
+                        ambulanceAlert.classList.remove('active');
+                    }
+                    
+                    document.getElementById('detectionsPanel').style.display = 'none';
+
+                } catch(err) {
+                    console.error('Polling error', err);
+                }
+            }, 600);
+        }
+
+    </script>
+</body>
+
+</html>
