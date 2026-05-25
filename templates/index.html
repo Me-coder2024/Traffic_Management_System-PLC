@@ -168,3 +168,178 @@
            ═══════════════════════════════════════════════════════════════ */
 
         const uploadZone = document.getElementById('uploadZone');
+        const fileInput = document.getElementById('fileInput');
+        const processingOverlay = document.getElementById('processingOverlay');
+        const processingText = document.getElementById('processingText');
+        const processingSub = document.getElementById('processingSub');
+        const resultsSection = document.getElementById('resultsSection');
+        const uploadSection = document.getElementById('uploadSection');
+        const newUploadBtn = document.getElementById('newUploadBtn');
+
+        // ─── Upload Zone Events ──────────────────────────────────────
+
+        uploadZone.addEventListener('click', () => fileInput.click());
+
+        uploadZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            uploadZone.classList.add('dragover');
+        });
+
+        uploadZone.addEventListener('dragleave', () => {
+            uploadZone.classList.remove('dragover');
+        });
+
+        uploadZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            uploadZone.classList.remove('dragover');
+            const files = e.dataTransfer.files;
+            if (files.length > 0) {
+                handleFile(files[0]);
+            }
+        });
+
+        fileInput.addEventListener('change', () => {
+            if (fileInput.files.length > 0) {
+                handleFile(fileInput.files[0]);
+            }
+        });
+
+        newUploadBtn.addEventListener('click', () => {
+            resultsSection.classList.remove('active');
+            uploadSection.style.display = 'block';
+            fileInput.value = '';
+        });
+
+        // ─── File Handler ────────────────────────────────────────────
+
+        async function handleFile(file) {
+            const isImage = file.type.startsWith('image/') || /\.(avif|webp|bmp|tiff)$/i.test(file.name);
+            const isVideo = file.type.startsWith('video/') || /\.(mp4|avi|mov|mkv|wmv|flv)$/i.test(file.name);
+
+            if (!isImage && !isVideo) {
+                alert('Unsupported file type. Please upload an image or video.');
+                return;
+            }
+
+            // Show processing overlay
+            showProcessing(isVideo);
+
+            const formData = new FormData();
+            formData.append('file', file);
+
+            try {
+                const response = await fetch('/detect', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const data = await response.json();
+
+                hideProcessing();
+
+                if (data.success) {
+                    displayResults(data);
+                } else {
+                    alert('Detection failed: ' + (data.error || 'Unknown error'));
+                }
+            } catch (err) {
+                hideProcessing();
+                alert('Network error: ' + err.message);
+            }
+        }
+
+        // ─── Processing State ────────────────────────────────────────
+
+        function showProcessing(isVideo) {
+            processingOverlay.classList.add('active');
+            if (isVideo) {
+                processingText.textContent = 'Processing Video...';
+                processingSub.textContent = 'This may take a while for longer videos. YOLOv8x is analyzing each frame.';
+            } else {
+                processingText.textContent = 'Analyzing Image...';
+                processingSub.textContent = 'YOLOv8x is detecting and classifying vehicles';
+            }
+        }
+
+        function hideProcessing() {
+            processingOverlay.classList.remove('active');
+        }
+
+        // ─── Display Results ─────────────────────────────────────────
+
+        function displayResults(data) {
+            uploadSection.style.display = 'none';
+            resultsSection.classList.add('active');
+
+            const counts = data.counts || {};
+            const detail = counts.detail || {};
+
+            // Update group counts with animation
+            animateCount('countFourWheeler', counts['4-Wheeler'] || 0);
+            animateCount('countTwoWheeler', counts['2-Wheeler'] || 0);
+            animateCount('countThreeWheeler', counts['3-Wheeler'] || 0);
+            animateCount('countHeavy', counts['Heavy'] || 0);
+            animateCount('countAmbulance', counts['Emergency'] || 0);
+            animateCount('countTotal', data.total_vehicles || 0);
+
+            // Show sub-type detail breakdowns
+            const groupMap = {
+                '4-Wheeler': { el: 'detailFourWheeler', types: ['Sedan', 'SUV', 'Hatchback', 'Van'] },
+                '2-Wheeler': { el: 'detailTwoWheeler', types: ['Motorcycle', 'Bicycle'] },
+                '3-Wheeler': { el: 'detailThreeWheeler', types: ['Auto-Rickshaw'] },
+                'Heavy': { el: 'detailHeavy', types: ['Bus', 'Truck', 'Mini Truck'] },
+            };
+            for (const [group, info] of Object.entries(groupMap)) {
+                const el = document.getElementById(info.el);
+                if (!el) continue;
+                const parts = info.types
+                    .filter(t => (detail[t] || 0) > 0)
+                    .map(t => `${t}: ${detail[t]}`);
+                el.textContent = parts.join(' · ');
+            }
+
+            // Processing time
+            document.getElementById('timeBadge').textContent = data.processing_time + 's';
+
+            // Ambulance alert
+            const ambulanceAlert = document.getElementById('ambulanceAlert');
+            if (data.ambulance_detected) {
+                ambulanceAlert.classList.add('active');
+            } else {
+                ambulanceAlert.classList.remove('active');
+            }
+
+            // Show result media
+            const resultImage = document.getElementById('resultImage');
+            const resultVideo = document.getElementById('resultVideo');
+            const downloadBtn = document.getElementById('downloadBtn');
+
+            if (data.file_type === 'image') {
+                resultImage.src = data.result_url;
+                resultImage.style.display = 'block';
+                resultVideo.style.display = 'none';
+            } else {
+                resultVideo.src = data.result_url;
+                resultVideo.style.display = 'block';
+                resultImage.style.display = 'none';
+            }
+
+            downloadBtn.href = data.result_url;
+
+            // Detection details (only for images)
+            const detectionsPanel = document.getElementById('detectionsPanel');
+            if (data.detections && data.detections.length > 0) {
+                detectionsPanel.style.display = 'block';
+                document.getElementById('detectionCount').textContent = data.detections.length;
+                renderDetections(data.detections);
+            } else {
+                detectionsPanel.style.display = 'none';
+            }
+        }
+
+        // ─── Animate Count ───────────────────────────────────────────
+
+        function animateCount(elementId, target) {
+            const el = document.getElementById(elementId);
+            const duration = 800;
+            const start = performance.now();
