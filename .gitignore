@@ -1,0 +1,10 @@
+.venv/
+.pytest_cache/
+__pycache__/
+*.pt
+*.mp4
+*.avif
+*.jpg
+*.png
+temp_backup/
+git_builder.py
