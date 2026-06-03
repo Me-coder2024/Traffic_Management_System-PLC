@@ -1348,3 +1348,61 @@ def _run_api_mode() -> None:
 
     # Fetch initial counts from YOLO API
     print("\n  Fetching initial vehicle counts from YOLO detection...")
+    initial_counts = _fetch_lane_counts_from_api()
+    if initial_counts is None:
+        print("  [WARNING] Could not fetch counts. Using zeros as starting point.")
+        initial_counts = [0, 0, 0, 0]
+
+    print(f"  Initial counts: L1={initial_counts[0]}, L2={initial_counts[1]}, "
+          f"L3={initial_counts[2]}, L4={initial_counts[3]}")
+    print(f"  Polling API every {API_POLL_INTERVAL}s for updated counts...")
+    print("  Press Ctrl+C to stop.\n")
+
+    lanes = [LaneState(i + 1, initial_counts[i]) for i in range(NUM_LANES)]
+    config = RunConfig(
+        realtime=True,
+        show_display=True,
+        log_to_csv=True,
+        validation_output=True,
+        mode_label="API MODE (YOLO Auto-Detect)",
+        api_mode=True,
+    )
+    run_controller(lanes, config)
+
+
+def main():
+    random.seed()
+    print("\n" + "=" * 72)
+    print("  ADAPTIVE TRAFFIC CONTROLLER v9.0 \u2014 Severe Traffic Optimised")
+    print("=" * 72)
+    print("  Features: Saturation Flow | Starvation Guard | Momentum AI")
+    print("  Severity tiers: NORMAL(<25) / SEVERE(<45) / CRITICAL(45+)")
+    print("  Tip: Enter 40-80 vehicles per lane to test severe/critical modes.")
+    print("  Tip: Select API Mode (4) to auto-detect from YOLO web app.\n")
+    
+    # Initialize MQTT connection
+    if MQTT_AVAILABLE:
+        print("[INFO] Initializing MQTT publisher...")
+        mqtt_publisher.connect_mqtt()
+    
+    choice = _prompt_menu_choice()
+
+    try:
+        if choice == "1":
+            initial = _prompt_initial_queues()
+            lanes = [LaneState(i + 1, initial[i]) for i in range(NUM_LANES)]
+            run_controller(lanes, RunConfig())
+        elif choice == "2":
+            run_stress_tests()
+        elif choice == "3":
+            long_run_test()
+        elif choice == "4":
+            _run_api_mode()
+    finally:
+        # Gracefully disconnect MQTT
+        if MQTT_AVAILABLE:
+            print("\n[INFO] Disconnecting MQTT publisher...")
+            mqtt_publisher.disconnect_mqtt()
+
+if __name__ == "__main__":
+    main()
