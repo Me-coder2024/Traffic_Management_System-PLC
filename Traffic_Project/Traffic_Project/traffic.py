@@ -98,3 +98,103 @@ PHASE_STALL_LIMIT           = (
     MAX_GREEN_CRITICAL
     + (GREEN_EXTENSION_TIME * MAX_GREEN_EXTENSIONS)
     + YELLOW_TIME
+    + ALL_RED_TIME
+)
+
+
+# ---------------------------------------------------------------------------
+# STATE MANAGEMENT (INTEGER MATH)
+# ---------------------------------------------------------------------------
+
+class LaneState:
+    """Runtime state for a single traffic lane."""
+    def __init__(self, lane_id: int, vehicles: float):
+        self.lane_id          : int   = lane_id
+        self.vehicles         : int   = int(vehicles)
+        self.previous_vehicles: int   = int(vehicles)
+        self.growth_rate      : int   = 0
+        self.cooldown         : int   = 0
+        self.partial_arrivals : float = 0.0
+        self.waiting_time     : int   = 0
+        self.signal           : str   = "RED"
+        self.arrival_rate     : float = _init_arrival(float(vehicles))
+        self.total_cleared    : int   = 0   # cumulative throughput per lane
+
+    def __repr__(self):
+        return (f"Lane {self.lane_id} {self.signal:<5} "
+                f"veh={self.vehicles} wait={self.waiting_time}s")
+
+
+def _init_arrival(vehicles: float) -> float:
+    # Heavier initial queues correlate with higher arrival rates (rush-hour)
+    base = 0.06 + min(vehicles, 40.0) * 0.007
+    return float(max(MIN_ARRIVAL, min(MAX_ARRIVAL, base + random.uniform(-0.02, 0.02))))
+
+
+# ---------------------------------------------------------------------------
+# API CLIENT — Fetch real vehicle counts from Flask YOLO detection
+# ---------------------------------------------------------------------------
+
+def _fetch_lane_counts_from_api() -> Optional[List[int]]:
+    """
+    Fetch live vehicle counts from the Flask web app's YOLO detection API.
+    Returns [count_L1, count_L2, count_L3, count_L4] or None on failure.
+    """
+    if not REQUESTS_AVAILABLE:
+        return None
+    try:
+        resp = requests.get(f"{API_BASE_URL}/api/lane/all_counts", timeout=3)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        counts = []
+        for lane_id in ['L1', 'L2', 'L3', 'L4']:
+            lane_data = data.get(lane_id, {})
+            counts.append(int(lane_data.get('vehicle_count', 0)))
+        return counts
+    except Exception:
+        return None
+
+
+def _check_api_available() -> bool:
+    """Check if the Flask web app API is reachable."""
+    if not REQUESTS_AVAILABLE:
+        print("[ERROR] 'requests' module not installed. Run: pip install requests")
+        return False
+    try:
+        resp = requests.get(f"{API_BASE_URL}/api/lane/all_counts", timeout=5)
+        return resp.status_code == 200
+    except Exception as e:
+        print(f"[ERROR] Cannot reach Flask API at {API_BASE_URL}: {e}")
+        print("        Make sure app.py is running first (python app.py)")
+        return False
+
+
+def _fetch_api_lane_statuses() -> Optional[dict]:
+    """Fetch full lane status info (status, mode, count) from the API."""
+    if not REQUESTS_AVAILABLE:
+        return None
+    try:
+        resp = requests.get(f"{API_BASE_URL}/api/lane/all_counts", timeout=3)
+        if resp.status_code == 200:
+            return resp.json()
+        return None
+    except Exception:
+        return None
+
+
+def _get_dynamic_clear_rate(vehicles: int, green_time: int) -> int:
+    """Human-centered queue discharge rate based on elapsed green time."""
+    if green_time <= STARTUP_DELAY:
+        return 0
+    if green_time <= 6:
+        return CLEAR_RATE_LIGHT
+    if green_time <= 10:
+        return CLEAR_RATE_HEAVY
+    if vehicles >= CRITICAL_THRESHOLD:
+        return CLEAR_RATE_CRITICAL
+    return CLEAR_RATE_HEAVY
+
+
+def _estimate_clearance_time(vehicles_to_clear: int, initial_queue: int) -> int:
+    """Estimate green seconds needed under staged queue discharge behavior."""
