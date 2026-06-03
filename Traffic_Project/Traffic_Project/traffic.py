@@ -448,3 +448,253 @@ class AIEngine:
         allocated_time = max(MIN_GREEN, min(max_green, allocated_time))
 
         return allocated_time, clearance_ratio, dynamic_gap_out_target
+
+
+class ControllerState:
+    def __init__(self):
+        self.allocation_phase : int      = 0
+        self.current_ranking  : List[int]= []
+        self.next_selected_lane: int     = 0
+        self.ai               = AIEngine()
+        self.cycle_throughput : int      = 0  # vehicles cleared this cycle
+        self.total_throughput : int      = 0  # all-time vehicles cleared
+
+
+@dataclass
+class RunConfig:
+    max_cycles: Optional[int] = None
+    max_seconds: Optional[int] = None
+    realtime: bool = True
+    show_display: bool = True
+    log_to_csv: bool = True
+    validation_output: bool = True
+    mode_label: str = "NORMAL MODE"
+    api_mode: bool = False
+
+
+class CSVTrafficLogger:
+    def __init__(self, file_path: str = CSV_LOG_FILE):
+        self.file_path = file_path
+        self._ensure_header()
+
+    def _ensure_header(self) -> None:
+        if os.path.exists(self.file_path):
+            return
+
+        with open(self.file_path, "a", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                "Timestamp",
+                "Cycle",
+                "Lane",
+                "Vehicles",
+                "WaitingTime",
+                "GrowthRate",
+                "Signal",
+                "NetworkHealth",
+                "Throughput",
+            ])
+
+    def append_rows(
+        self,
+        cycle: int,
+        lanes: List[LaneState],
+        network_health: float,
+        throughput: float,
+    ) -> None:
+        timestamp = datetime.now().isoformat(timespec="seconds")
+        with open(self.file_path, "a", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            for lane in lanes:
+                writer.writerow([
+                    timestamp,
+                    cycle,
+                    lane.lane_id,
+                    lane.vehicles,
+                    lane.waiting_time,
+                    lane.growth_rate,
+                    lane.signal,
+                    f"{network_health:.2f}",
+                    f"{throughput:.2f}",
+                ])
+
+
+class ValidationEngine:
+    def __init__(self, lanes: List[LaneState]):
+        lane_ids = [lane.lane_id for lane in lanes]
+        self.average_wait_time: float = 0.0
+        self.max_wait_time: int = 0
+        self.total_queue: int = 0
+        self.vehicles_cleared: int = 0
+        self.throughput: float = 0.0
+        self.network_health: float = 0.0
+        self.starvation_events: int = 0
+        self.green_extensions: int = 0
+        self.gap_out_events: int = 0
+        self.green_extension_count: int = 0
+        self.gap_out_count: int = 0
+        self.last_served_second: Dict[int, int] = {lane_id: 0 for lane_id in lane_ids}
+        self.starvation_active: Dict[int, bool] = {lane_id: False for lane_id in lane_ids}
+        self.failure_reasons: List[str] = []
+        self.last_total_throughput: int = 0
+        self.last_progress_second: int = 0
+
+    def update_metrics(self, lanes: List[LaneState], state: ControllerState, elapsed_seconds: int) -> None:
+        self.average_wait_time = (
+            sum(l.waiting_time for l in lanes) / len(lanes) if lanes else 0.0
+        )
+        self.max_wait_time = max((l.waiting_time for l in lanes), default=0)
+        self.total_queue = sum(l.vehicles for l in lanes)
+        self.vehicles_cleared = state.cycle_throughput
+        self.throughput = (
+            state.total_throughput / elapsed_seconds
+            if elapsed_seconds > 0 else float(state.total_throughput)
+        )
+        self.network_health = _network_health(lanes)
+
+        if state.total_throughput != self.last_total_throughput or self.total_queue == 0:
+            self.last_progress_second = elapsed_seconds
+            self.last_total_throughput = state.total_throughput
+
+    def record_service(self, lane_id: int, elapsed_seconds: int) -> None:
+        self.last_served_second[lane_id] = elapsed_seconds
+
+    def record_starvation_event(self, lane_id: int) -> None:
+        self.starvation_events += 1
+        print("[STARVATION GUARD ACTIVATED]")
+        print(f"Lane {lane_id}")
+
+    def detect_starvation(self, lanes: List[LaneState]) -> None:
+        for lane in lanes:
+            is_starving = lane.waiting_time >= STARVATION_LIMIT
+            if is_starving and not self.starvation_active[lane.lane_id]:
+                self.starvation_active[lane.lane_id] = True
+                self.record_starvation_event(lane.lane_id)
+            elif not is_starving:
+                self.starvation_active[lane.lane_id] = False
+
+    def record_green_extension(self) -> None:
+        self.green_extensions += 1
+        self.green_extension_count += 1
+
+    def record_gap_out(self) -> None:
+        self.gap_out_events += 1
+        self.gap_out_count += 1
+
+    def _record_failure(self, reason: str) -> None:
+        if reason not in self.failure_reasons:
+            self.failure_reasons.append(reason)
+
+    def validate_snapshot(
+        self,
+        lanes: List[LaneState],
+        state: ControllerState,
+        selected_lane_id: int,
+        elapsed_seconds: int,
+        phase_elapsed: int,
+        extensions_used: int,
+    ) -> bool:
+        self.update_metrics(lanes, state, elapsed_seconds)
+
+        if any(lane.vehicles < 0 for lane in lanes):
+            self._record_failure("Negative vehicle count detected.")
+        if any(lane.waiting_time < 0 for lane in lanes):
+            self._record_failure("Negative waiting time detected.")
+        if extensions_used > MAX_GREEN_EXTENSIONS:
+            self._record_failure("Infinite green extension loop detected.")
+        if phase_elapsed > PHASE_STALL_LIMIT:
+            self._record_failure("Phase time exceeded safe bounds.")
+        if any(lane.signal not in VALID_SIGNALS for lane in lanes):
+            self._record_failure("Invalid signal state detected.")
+        if state.cycle_throughput < 0 or state.total_throughput < 0 or state.total_throughput > 1_000_000_000:
+            self._record_failure("Throughput overflow detected.")
+
+        for lane in lanes:
+            ignored_for = elapsed_seconds - self.last_served_second.get(lane.lane_id, 0)
+            if lane.vehicles > 0 and lane.waiting_time >= STARVATION_LIMIT and ignored_for > (STARVATION_LIMIT + MAX_GREEN_CRITICAL):
+                self._record_failure(f"Lane {lane.lane_id} appears permanently ignored.")
+
+        if (
+            self.total_queue > 0
+            and elapsed_seconds - self.last_progress_second > PHASE_STALL_LIMIT
+            and selected_lane_id == 0
+        ):
+            self._record_failure("Cooldown deadlock detected.")
+        elif (
+            self.total_queue > 0
+            and elapsed_seconds - self.last_progress_second > PHASE_STALL_LIMIT
+            and all(lane.cooldown > 0 for lane in lanes if lane.vehicles > 0)
+        ):
+            self._record_failure("Cooldown deadlock detected.")
+
+        return not self.failure_reasons
+
+    def print_validation_status(self) -> None:
+        if self.failure_reasons:
+            print("[VALIDATION FAILED]")
+            print(f"Reason: {self.failure_reasons[-1]}")
+        else:
+            print("[VALIDATION PASS]")
+
+    def latest_failure(self) -> Optional[str]:
+        return self.failure_reasons[-1] if self.failure_reasons else None
+
+
+
+# ---------------------------------------------------------------------------
+# CUSTOM RANKING LOGIC
+# ---------------------------------------------------------------------------
+
+def compute_custom_ranking(lanes: List[LaneState]) -> List[int]:
+    """
+    STARVATION GUARD: any lane waiting >= STARVATION_LIMIT seconds is
+    force-elevated to the front, ordered by longest wait first.
+    Remaining slots follow descending adaptive priority score.
+    """
+    starving = sorted(
+        [l for l in lanes if l.waiting_time >= STARVATION_LIMIT],
+        key=lambda l: -l.waiting_time
+    )
+    non_starving = [l for l in lanes if l.waiting_time < STARVATION_LIMIT]
+    return [l.lane_id for l in starving] + _standard_rank(non_starving)
+
+
+def _standard_rank(pool: List[LaneState]) -> List[int]:
+    """Sort non-starving lanes by descending adaptive priority score."""
+    ranked = sorted(
+        pool,
+        key=lambda l: (
+            -_pressure_score(l),
+            -l.vehicles,
+            -l.waiting_time,
+            -l.growth_rate,
+            l.lane_id,
+        )
+    )
+    return [lane.lane_id for lane in ranked]
+
+
+def _pick_eligible_lane(lanes: List[LaneState], ranking: List[int]) -> int:
+    lane_map = {lane.lane_id: lane for lane in lanes}
+    fallback_lane = 0
+    fallback_non_empty_lane = 0
+
+    for lane_id in ranking:
+        lane = lane_map[lane_id]
+        if fallback_lane == 0:
+            fallback_lane = lane_id
+        if lane.vehicles <= 0:
+            continue
+        if fallback_non_empty_lane == 0:
+            fallback_non_empty_lane = lane_id
+
+        cooldown_blocked = (
+            lane.cooldown > 0
+            and lane.waiting_time < STARVATION_LIMIT
+            and lane.vehicles < CRITICAL_THRESHOLD
+        )
+        if not cooldown_blocked:
+            return lane_id
+
+    if fallback_non_empty_lane > 0:
+        return fallback_non_empty_lane
