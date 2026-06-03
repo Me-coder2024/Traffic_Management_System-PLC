@@ -198,3 +198,253 @@ def _get_dynamic_clear_rate(vehicles: int, green_time: int) -> int:
 
 def _estimate_clearance_time(vehicles_to_clear: int, initial_queue: int) -> int:
     """Estimate green seconds needed under staged queue discharge behavior."""
+    if vehicles_to_clear <= 0 or initial_queue <= 0:
+        return 0
+
+    remaining = vehicles_to_clear
+    queue = initial_queue
+    green_time = 0
+
+    while remaining > 0 and queue > 0:
+        green_time += 1
+        rate = _get_dynamic_clear_rate(queue, green_time)
+        if rate <= 0:
+            continue
+
+        cleared = min(rate, remaining, queue)
+        remaining -= cleared
+        queue -= cleared
+
+    return green_time
+
+
+def _get_max_green(lanes: 'List[LaneState]') -> int:
+    """Dynamic green ceiling: rises when the network is severely congested."""
+    worst = max(l.vehicles for l in lanes)
+    if worst >= CRITICAL_THRESHOLD:
+        return MAX_GREEN_CRITICAL
+    if worst >= SEVERE_THRESHOLD:
+        return MAX_GREEN_SEVERE
+    return MAX_GREEN_NORMAL
+
+
+def _severity_tier(lanes: 'List[LaneState]') -> str:
+    worst = max(l.vehicles for l in lanes)
+    if worst >= CRITICAL_THRESHOLD: return "CRITICAL"
+    if worst >= SEVERE_THRESHOLD:   return "SEVERE"
+    if worst >= 10:                 return "HEAVY"
+    return "NORMAL"
+
+
+def _severity_score(vehicles: int) -> int:
+    if vehicles < 5:
+        return 0
+    if vehicles < 10:
+        return 1
+    if vehicles < SEVERE_THRESHOLD:
+        return 2
+    if vehicles < CRITICAL_THRESHOLD:
+        return 3
+    return 4
+
+
+def _pressure_score(lane: LaneState) -> float:
+    return (
+        (lane.vehicles * 0.60)
+        + (lane.waiting_time * 0.30)
+        + (lane.growth_rate * 0.10)
+    )
+
+
+def _phase_cooldown_step(lanes: List[LaneState], served_lane_id: int = 0) -> None:
+    for lane in lanes:
+        lane.cooldown = max(0, lane.cooldown - 1)
+
+    if served_lane_id > 0:
+        served_lane = next((lane for lane in lanes if lane.lane_id == served_lane_id), None)
+        if served_lane is not None:
+            served_lane.cooldown = 1
+
+
+def _network_health(lanes: List[LaneState]) -> float:
+    average_wait_time = sum(l.waiting_time for l in lanes) / len(lanes) if lanes else 0.0
+    total_queue = sum(l.vehicles for l in lanes)
+    health = 100 - ((average_wait_time * 0.5) + (total_queue * 0.2))
+    return max(0.0, min(100.0, health))
+
+
+def _set_signal_states(
+    lanes: List[LaneState], active_lane_id: int, phase_mode: str,
+    countdown: int, time_elapsed: int
+) -> None:
+    for lane in lanes:
+        lane.signal = "RED"
+
+    if phase_mode == "GREEN":
+        active_lane = next((lane for lane in lanes if lane.lane_id == active_lane_id), None)
+        if active_lane is not None:
+            active_lane.signal = "ACCEL" if (time_elapsed <= STARTUP_DELAY and countdown > 0) else "GREEN"
+    elif phase_mode == "YELLOW":
+        active_lane = next((lane for lane in lanes if lane.lane_id == active_lane_id), None)
+        if active_lane is not None:
+            active_lane.signal = "YELLOW"
+
+
+def _plc_outputs(lanes: List[LaneState]) -> List[str]:
+    outputs = []
+    for lane in lanes:
+        red = 1 if lane.signal == "RED" else 0
+        yellow = 1 if lane.signal == "YELLOW" else 0
+        green = 1 if lane.signal in {"GREEN", "ACCEL"} else 0
+        outputs.append(
+            f"L{lane.lane_id}_R={red} L{lane.lane_id}_Y={yellow} L{lane.lane_id}_G={green}"
+        )
+    return outputs
+
+
+def _plc_outputs_as_json(lanes: List[LaneState]) -> Dict[str, int]:
+    """Convert PLC outputs to JSON dictionary format for MQTT publishing."""
+    output_dict = {}
+    for lane in lanes:
+        red = 1 if lane.signal == "RED" else 0
+        yellow = 1 if lane.signal == "YELLOW" else 0
+        green = 1 if lane.signal in {"GREEN", "ACCEL"} else 0
+        output_dict[f"L{lane.lane_id}_R"] = red
+        output_dict[f"L{lane.lane_id}_Y"] = yellow
+        output_dict[f"L{lane.lane_id}_G"] = green
+    return output_dict
+
+
+def _mqtt_payload_from_state(
+    lanes: List[LaneState],
+    green_id: int,
+    state: 'ControllerState',
+) -> Dict[str, object]:
+    """Build enriched MQTT payload from current controller state."""
+    payload = _plc_outputs_as_json(lanes)
+    payload["active_lane"] = int(green_id) if green_id else 0
+    payload["next_selected_lane"] = int(state.next_selected_lane) if state.next_selected_lane else 0
+    payload["priority_scores"] = {
+        f"Lane{lane.lane_id}": round(_pressure_score(lane), 2)
+        for lane in lanes
+    }
+    payload["priority_order"] = (
+        state.current_ranking if state.current_ranking else compute_custom_ranking(lanes)
+    )
+    return payload
+
+
+def _should_extend_green(lanes: List[LaneState], green_id: int) -> bool:
+    ranking = compute_custom_ranking(lanes)
+    if not ranking or ranking[0] != green_id:
+        return False
+
+    green_lane = next(l for l in lanes if l.lane_id == green_id)
+    return _severity_score(green_lane.vehicles) >= 3 and green_lane.vehicles > 0
+
+
+def _run_transition_phase(
+    lanes: List[LaneState], state: 'ControllerState', lane_id: int, cycle: int,
+    gap_out_status: str, target_pct: float, gap_out_thresh: int, duration: int,
+    phase_mode: str, max_green: int, config: 'RunConfig',
+    validation: 'ValidationEngine', logger: Optional['CSVTrafficLogger'],
+    elapsed_seconds: int
+) -> int:
+    for countdown in range(duration, 0, -1):
+        _capture_snapshot(
+            lanes, state, cycle, elapsed_seconds, lane_id, countdown, max_green, gap_out_status,
+            target_pct, gap_out_thresh, elapsed_seconds, phase_mode, config,
+            validation, logger
+        )
+        elapsed_seconds = _advance_simulation_second(elapsed_seconds, config)
+        validation.validate_snapshot(lanes, state, lane_id, elapsed_seconds, 0, 0)
+        if config.max_seconds is not None and elapsed_seconds >= config.max_seconds:
+            break
+    return elapsed_seconds
+
+
+# ---------------------------------------------------------------------------
+# REAL-TIME AI CLEARANCE TRAINER
+# ---------------------------------------------------------------------------
+
+class AIEngine:
+    def __init__(self):
+        self.epoch            = 1
+        self.w_base           = 1.0   # Base clearance ratio (target lane)
+        self.w_penalty        = 0.6   # Penalty for competing traffic
+        self.bias             = 4.0   # Safety buffer (seconds)
+        # Momentum terms - carry directional pressure across epochs
+        self.m_base           = 0.0
+        self.m_penalty        = 0.0
+        self.m_bias           = 0.0
+        self.momentum_decay   = 0.7
+        self.consecutive_jams = 0     # How many epochs the queue has been growing
+        self.previous_queue   = 9999.0
+        self.trend            = "INITIALIZING..."
+
+    def train_epoch(self, current_total_queue: int) -> None:
+        self.epoch += 1
+        delta_queue = current_total_queue - self.previous_queue
+
+        if delta_queue <= 0:
+            self.consecutive_jams = max(0, self.consecutive_jams - 1)
+            self.trend = (
+                f"OPTIMIZING  ([OK] Queue down {abs(int(delta_queue))}v "
+                f"| Jam streak: {self.consecutive_jams})"
+            )
+            # Conservative nudge: stay near what is working
+            nudge = random.uniform(-0.02, 0.02)
+            self.m_penalty = self.momentum_decay * self.m_penalty + nudge
+            self.w_penalty = max(0.1, min(0.9, self.w_penalty + self.m_penalty))
+        else:
+            self.consecutive_jams += 1
+            severity = min(self.consecutive_jams, 10)
+            self.trend = (
+                f"EXPLORING   ([X] Queue grew +{int(delta_queue)}v "
+                f"| Jam streak: {self.consecutive_jams})"
+            )
+            # Momentum-directed: push harder the longer jams persist
+            db = random.uniform(-0.05, 0.20) * (1 + severity * 0.05)
+            self.m_base    = self.momentum_decay * self.m_base    + db
+            self.w_base    = max(0.5, min(1.0, self.w_base    + self.m_base))
+
+            dp = random.uniform(-0.05, 0.20) * (1 + severity * 0.04)
+            self.m_penalty = self.momentum_decay * self.m_penalty + dp
+            self.w_penalty = max(0.1, min(0.9, self.w_penalty + self.m_penalty))
+
+            dbi = random.uniform(-0.5, 1.5) * (1 + severity * 0.1)
+            self.m_bias    = self.momentum_decay * self.m_bias   + dbi
+            self.bias      = max(3.0, min(12.0, self.bias        + self.m_bias))
+
+        self.previous_queue = current_total_queue
+
+    def compute_clearance_plan(
+        self, target_id: int, lanes: List[LaneState]
+    ) -> Tuple[int, float, int]:
+        target = next(l for l in lanes if l.lane_id == target_id)
+        competing = sum(l.vehicles for l in lanes) - target.vehicles
+
+        CAPACITY   = 100.0
+        x_compete  = min(competing / CAPACITY, 1.0)
+
+        # Severity bonus: force more aggressive clearance for critical lanes
+        if target.vehicles >= CRITICAL_THRESHOLD:
+            sev_bonus = 0.25
+        elif target.vehicles >= SEVERE_THRESHOLD:
+            sev_bonus = 0.12
+        else:
+            sev_bonus = 0.0
+
+        clearance_ratio = max(
+            0.15,
+            min(1.0, self.w_base - (x_compete * self.w_penalty) + sev_bonus)
+        )
+        cars_to_clear          = int(target.vehicles * clearance_ratio)
+        dynamic_gap_out_target = target.vehicles - cars_to_clear
+
+        clear_seconds  = _estimate_clearance_time(cars_to_clear, target.vehicles)
+        allocated_time = clear_seconds + int(self.bias)
+        max_green      = _get_max_green(lanes)
+        allocated_time = max(MIN_GREEN, min(max_green, allocated_time))
+
+        return allocated_time, clearance_ratio, dynamic_gap_out_target
