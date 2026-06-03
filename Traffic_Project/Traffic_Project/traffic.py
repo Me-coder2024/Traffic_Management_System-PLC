@@ -698,3 +698,103 @@ def _pick_eligible_lane(lanes: List[LaneState], ranking: List[int]) -> int:
 
     if fallback_non_empty_lane > 0:
         return fallback_non_empty_lane
+
+    return fallback_lane if fallback_lane > 0 else 1
+
+
+def _refresh_next_selection(lanes: List[LaneState], state: ControllerState) -> int:
+    state.current_ranking = compute_custom_ranking(lanes)
+    state.next_selected_lane = _pick_eligible_lane(lanes, state.current_ranking)
+    return state.next_selected_lane
+
+
+def select_allocated_lane(lanes: List[LaneState], state: ControllerState) -> int:
+    if state.allocation_phase == 0 or not state.current_ranking:
+        if state.ai.epoch > 1:
+            state.ai.train_epoch(sum(l.vehicles for l in lanes))
+        else:
+            state.ai.previous_queue = sum(l.vehicles for l in lanes)
+            state.ai.epoch += 1
+
+    return _refresh_next_selection(lanes, state)
+
+
+# ---------------------------------------------------------------------------
+# TRAFFIC DYNAMICS (WITH ACCELERATION PHYSICS)
+# ---------------------------------------------------------------------------
+
+def update_traffic_per_second(
+    lanes: List[LaneState], green_id: int, time_elapsed: int, state: ControllerState,
+    api_mode: bool = False
+) -> None:
+    # In API mode, fetch fresh counts from the YOLO detection API periodically
+    api_counts = None
+    if api_mode:
+        api_counts = _fetch_lane_counts_from_api()
+
+    for lane in lanes:
+        lane.arrival_rate = max(
+            MIN_ARRIVAL,
+            min(MAX_ARRIVAL, lane.arrival_rate + random.uniform(-0.015, 0.015))
+        )
+
+        if lane.lane_id == green_id:
+            # STAGED DISCHARGE + STARTUP LOST TIME
+            if lane.vehicles > 0:
+                rate    = _get_dynamic_clear_rate(lane.vehicles, time_elapsed)
+                cleared = min(rate, lane.vehicles)
+                lane.vehicles          -= cleared
+                lane.total_cleared     += cleared
+                state.cycle_throughput += cleared
+                state.total_throughput += cleared
+            lane.waiting_time = 0
+            lane.signal = "GREEN"
+        else:
+            if api_mode and api_counts is not None:
+                # Use real YOLO-detected counts for RED lanes
+                api_count = api_counts[lane.lane_id - 1]  # lane_id is 1-indexed
+                if api_count > 0:
+                    lane.vehicles = api_count
+                # If API returns 0 but no feed is active, keep existing count
+            else:
+                # Simulation mode: accumulate fractional arrivals
+                lane.partial_arrivals += lane.arrival_rate
+                if lane.partial_arrivals >= 1.0:
+                    new_cars = int(lane.partial_arrivals)
+                    lane.vehicles += new_cars
+                    lane.partial_arrivals -= new_cars
+            lane.waiting_time += 1
+            lane.signal = "RED"
+
+        lane.growth_rate = lane.vehicles - lane.previous_vehicles
+        lane.previous_vehicles = lane.vehicles
+
+
+# ---------------------------------------------------------------------------
+# DISPLAY
+# ---------------------------------------------------------------------------
+
+def _clear():
+    if os.name == "nt":
+        os.system("")
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
+
+def _congestion_label(v: float) -> str:
+    if v < 5:                  return "Clear   "
+    if v < 10:                 return "Low     "
+    if v < SEVERE_THRESHOLD:   return "Moderate"
+    if v < CRITICAL_THRESHOLD: return "Severe  "
+    return "CRITICAL"
+
+def _queue_bar(v: int, cap: int = 70, width: int = 18) -> str:
+    filled = int(min(v / cap, 1.0) * width)
+    ch = "\u2588" if v >= CRITICAL_THRESHOLD else ("#" if v >= SEVERE_THRESHOLD else "-")
+    return "[" + ch * filled + "." * (width - filled) + "]"
+
+def display_system(
+    lanes: List[LaneState], state: ControllerState, green_id: int,
+    countdown: int, max_green: int, cycle: int, gap_out_status: str,
+    target_pct: float, gap_out_thresh: int, time_elapsed: int,
+    phase_mode: str = "GREEN"
+):
