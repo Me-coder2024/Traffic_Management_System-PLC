@@ -1198,3 +1198,153 @@ def run_controller(
     except KeyboardInterrupt:
         if config.show_display:
             _clear()
+        print("\n  Simulation stopped by user.\n")
+        stable = False
+    except Exception as exc:
+        validation._record_failure(f"Crash detected: {exc}")
+        stable = False
+
+    return _build_result(
+        validation, state, initial_total_queue, elapsed_seconds, stable, config.mode_label
+    )
+
+
+def _create_lanes(initial_queues: Tuple[int, int, int, int]) -> List[LaneState]:
+    return [LaneState(i + 1, initial_queues[i]) for i in range(NUM_LANES)]
+
+
+def _print_stress_summary(results: List[Tuple[int, Tuple[int, int, int, int], Dict[str, object]]]) -> None:
+    print("\n" + "=" * 112)
+    print("STRESS TEST SUMMARY")
+    print("=" * 112)
+    header = (
+        f"{'Case':<6}{'Initial Queues':<20}{'Avg Wait':>12}{'Max Wait':>12}"
+        f"{'Throughput':>14}{'Queue Red.':>14}{'Health':>10}{'Score':>10}{'Status':>14}"
+    )
+    print(header)
+    print("-" * 112)
+
+    for case_id, queues, result in results:
+        status = "PASS" if result["validation_passed"] else "FAILED"
+        print(
+            f"{case_id:<6}{str(queues):<20}{result['average_wait']:>12.2f}"
+            f"{result['max_wait']:>12d}{result['throughput']:>14.2f}"
+            f"{result['queue_reduction']:>14d}{result['network_health']:>10.2f}"
+            f"{result['controller_score']:>10.0f}{status:>14}"
+        )
+
+
+def run_stress_tests() -> List[Dict[str, object]]:
+    print("\n" + "=" * 72)
+    print("STRESS TEST MODE")
+    print("=" * 72)
+
+    results: List[Tuple[int, Tuple[int, int, int, int], Dict[str, object]]] = []
+    for index, case in enumerate(STRESS_TEST_CASES, start=1):
+        print(f"\nCASE {index}: {case}")
+        lanes = _create_lanes(case)
+        result = run_controller(
+            lanes,
+            RunConfig(
+                max_seconds=DEFAULT_STRESS_TEST_SECONDS,
+                realtime=False,
+                show_display=False,
+                log_to_csv=True,
+                validation_output=True,
+                mode_label=f"STRESS CASE {index}",
+            ),
+        )
+        results.append((index, case, result))
+
+    _print_stress_summary(results)
+    return [result for _, _, result in results]
+
+
+def long_run_test() -> Dict[str, object]:
+    print("\n" + "=" * 72)
+    print("LONG RUN STABILITY TEST")
+    print("=" * 72)
+
+    result = run_controller(
+        _create_lanes((100, 100, 100, 100)),
+        RunConfig(
+            max_seconds=LONG_RUN_SECONDS,
+            realtime=False,
+            show_display=False,
+            log_to_csv=True,
+            validation_output=True,
+            mode_label="LONG RUN STABILITY TEST",
+        ),
+    )
+
+    if result["stable"] and result["elapsed_seconds"] >= LONG_RUN_SECONDS:
+        print("SYSTEM STABLE")
+    else:
+        print("SYSTEM FAILED")
+        if result["validation_reason"]:
+            print(f"Reason: {result['validation_reason']}")
+    return result
+
+
+def _prompt_initial_queues() -> List[float]:
+    initial = []
+    for i in range(1, NUM_LANES + 1):
+        while True:
+            try:
+                val = float(input(f"  Lane {i} queue size (0-999): ").strip())
+                if val >= 0:
+                    initial.append(val)
+                    break
+            except ValueError:
+                print("  Invalid input. Please enter a number.")
+    return initial
+
+
+def _prompt_menu_choice() -> str:
+    while True:
+        print("1. Normal Mode (Manual Input)")
+        print("2. Stress Test Mode")
+        print("3. Long Run Stability Test")
+        print("4. API Mode (Auto-detect from YOLO Web App)")
+        choice = input("Choose mode: ").strip()
+        if choice in {"1", "2", "3", "4"}:
+            return choice
+        print("Invalid choice. Please select 1, 2, 3, or 4.\n")
+
+
+def _run_api_mode() -> None:
+    """
+    API Mode: Fetch real vehicle counts from the Flask YOLO web app.
+    No manual input needed — counts come from /api/lane/all_counts.
+    """
+    print("\n" + "=" * 72)
+    print("  API MODE — Auto-detecting vehicles from YOLO Web App")
+    print("=" * 72)
+    print(f"  Connecting to Flask API at {API_BASE_URL}...")
+
+    if not _check_api_available():
+        print("\n  [FAILED] Cannot start API mode.")
+        print("  Please ensure:")
+        print("    1. Flask app is running: python app.py")
+        print("    2. Open http://localhost:5000/dashboard in browser")
+        print("    3. Assign video/live feeds to lanes L1-L4")
+        print("    4. Then re-run this script and select API Mode.\n")
+        return
+
+    print("  [OK] Flask API is reachable!")
+
+    # Show current lane statuses from the web app
+    statuses = _fetch_api_lane_statuses()
+    if statuses:
+        print("\n  Current Lane Feed Status:")
+        print("  " + "-" * 50)
+        for lane_id in ['L1', 'L2', 'L3', 'L4']:
+            info = statuses.get(lane_id, {})
+            status = info.get('status', 'unknown')
+            mode = info.get('mode', 'none') or 'none'
+            count = info.get('vehicle_count', 0)
+            print(f"    {lane_id}: status={status:<12} mode={mode:<8} vehicles={count}")
+        print("  " + "-" * 50)
+
+    # Fetch initial counts from YOLO API
+    print("\n  Fetching initial vehicle counts from YOLO detection...")
