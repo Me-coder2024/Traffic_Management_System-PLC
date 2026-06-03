@@ -8,3 +8,8 @@ __pycache__/
 *.png
 temp_backup/
 git_builder.py
+
+traffic_log.csv
+*.csv
+temp_commit_staging/
+batch_commit.ps1
