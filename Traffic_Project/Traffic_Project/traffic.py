@@ -798,3 +798,203 @@ def display_system(
     target_pct: float, gap_out_thresh: int, time_elapsed: int,
     phase_mode: str = "GREEN"
 ):
+    _clear()
+    W  = 88
+    DL = "=" * W
+    SL = "-" * W
+
+    _set_signal_states(lanes, green_id, phase_mode, countdown, time_elapsed)
+
+    tier = _severity_tier(lanes)
+    tier_tag = {"NORMAL": "NORMAL ", "HEAVY": "HEAVY  ",
+                "SEVERE": "SEVERE!", "CRITICAL": "!!!CRITICAL!!!"}.get(tier, tier)
+    current_scores = {lane.lane_id: _pressure_score(lane) for lane in lanes}
+    total_q  = sum(l.vehicles for l in lanes)
+    denom    = state.total_throughput + total_q
+    eff      = (state.total_throughput / denom * 100) if denom > 0 else 0.0
+    health   = _network_health(lanes)
+    gl       = next(l for l in lanes if l.lane_id == green_id)
+    rate     = _get_dynamic_clear_rate(gl.vehicles, time_elapsed) if phase_mode == "GREEN" else 0
+
+    print(DL)
+    print(f"  ADAPTIVE TRAFFIC CONTROLLER v9.0 \u2014 Severe Traffic Optimised".center(W))
+    print(DL)
+
+    roles        = ["ADAPTIVE", "ADAPTIVE", "ADAPTIVE", "ADAPTIVE"]
+    current_role = roles[state.allocation_phase] if state.allocation_phase < len(roles) else "OVERRIDE"
+    mode         = "Peak (Partial Clear)" if target_pct < 0.60 else "Full Clear"
+
+    print(
+        f"  Cycle {cycle:<5d} Phase: {state.allocation_phase+1}/{NUM_LANES}"
+        f" ({current_role:<14}) Active: Lane {green_id}  "
+        f"Limit: {max_green:>3d}s  Network: [{tier_tag}]"
+    )
+    print(
+        f"  AI GOAL: Clear {target_pct*100:3.0f}% [{mode:<20}] "
+        f"Gap-out<=>{gap_out_thresh:<2d}v  Discharge: {rate}v/s  "
+        f"Efficiency: {eff:5.1f}%"
+    )
+
+    if gap_out_status:
+        print(SL)
+        print(f"  >> ACTUATED EVENT: {gap_out_status}")
+
+    print(DL)
+    print(
+        f"  {'LANE':<6}{'SIGNAL':<9}{'QUEUE (cap=70)':<22}{'VEH':>5}"
+        f" {'WAIT':>7}  {'SEVERITY':<10}{'TIMER':>8}  {'CLEARED':>8}"
+    )
+    print(SL)
+
+    for lane in lanes:
+        is_phase_lane = (lane.lane_id == green_id and phase_mode != "ALL_RED")
+        sig = lane.signal
+        if sig == "RED" and lane.waiting_time >= STARVATION_LIMIT:
+            sig = "STARVE!"
+
+        bar   = _queue_bar(lane.vehicles)
+        timer = f"{countdown:>2d}s ->" if is_phase_lane else ""
+        mark  = "  << ACTIVE" if is_phase_lane else ""
+
+        q_pos = ""
+        if lane.lane_id in state.current_ranking:
+            idx = state.current_ranking.index(lane.lane_id)
+            if idx > 0:
+                q_pos = f" (Q#{idx + 1})"
+
+        print(
+            f"  Lane {lane.lane_id:<2} {sig:<9}{bar:<22}"
+            f"{lane.vehicles:>5d} {lane.waiting_time:>5d}s  "
+            f"{_congestion_label(lane.vehicles):<10}"
+            f"{timer:>8}  {lane.total_cleared:>7d}v{mark}{q_pos}"
+        )
+
+    print(DL)
+    ai = state.ai
+    print(
+        f"  AI Epoch {ai.epoch:<5}  "
+        f"BaseClear:{ai.w_base:.3f}  Penalty:{ai.w_penalty:.3f}  "
+        f"Bias:{ai.bias:.2f}  JamStreak:{ai.consecutive_jams}"
+    )
+    print(f"  {ai.trend}")
+    print(
+        f"  Network: {total_q:>4d} queued  "
+        f"| Cycle cleared: {state.cycle_throughput:>4d}v  "
+        f"| All-time cleared: {state.total_throughput:>6d}v"
+    )
+    print(f"  NETWORK HEALTH: {health:5.1f}%")
+    print(SL)
+    print("  CURRENT PRIORITY SCORES")
+    for lane_id in range(1, NUM_LANES + 1):
+        print(f"  Lane {lane_id}: {current_scores.get(lane_id, 0.0):5.2f}")
+    print(f"  NEXT SELECTED LANE: {state.next_selected_lane}")
+    print(SL)
+    print("  PLC OUTPUTS")
+    for output in _plc_outputs(lanes):
+        print(f"  {output}")
+    print(DL)
+
+
+def _compute_controller_score(
+    validation: ValidationEngine,
+    state: ControllerState,
+    initial_total_queue: int,
+) -> float:
+    if initial_total_queue > 0:
+        throughput_score = min(100.0, (state.total_throughput / initial_total_queue) * 100.0)
+        queue_reduction_score = (
+            (initial_total_queue - validation.total_queue) / initial_total_queue
+        ) * 100.0
+    else:
+        throughput_score = 100.0 if state.total_throughput == 0 else 0.0
+        queue_reduction_score = 100.0 if validation.total_queue == 0 else 0.0
+
+    queue_reduction_score = max(0.0, min(100.0, queue_reduction_score))
+    average_wait_score = max(
+        0.0,
+        min(100.0, 100.0 - ((validation.average_wait_time / max(1, STARVATION_LIMIT)) * 100.0))
+    )
+    health_score = max(0.0, min(100.0, validation.network_health))
+
+    score = (
+        (throughput_score * 0.40)
+        + (average_wait_score * 0.30)
+        + (queue_reduction_score * 0.20)
+        + (health_score * 0.10)
+    )
+    return max(0.0, min(100.0, score))
+
+
+def _print_performance_report(
+    validation: ValidationEngine,
+    state: ControllerState,
+    initial_total_queue: int,
+) -> float:
+    queue_reduction = initial_total_queue - validation.total_queue
+    score = _compute_controller_score(validation, state, initial_total_queue)
+
+    print("PERFORMANCE REPORT")
+    print(f"Average Wait: {validation.average_wait_time:.2f}s")
+    print(f"Maximum Wait: {validation.max_wait_time}s")
+    print(f"Current Queue: {validation.total_queue} vehicles")
+    print(f"Vehicles Cleared: {validation.vehicles_cleared} vehicles")
+    print(f"Throughput: {validation.throughput:.2f} veh/s")
+    print(f"Network Health: {validation.network_health:.2f}%")
+    print(f"Gap-Out Events: {validation.gap_out_events}")
+    print(f"Green Extensions: {validation.green_extensions}")
+    print(f"Starvation Events: {validation.starvation_events}")
+    print(f"Queue Reduction: {queue_reduction} vehicles")
+    print(f"GAP-OUT EVENTS: {validation.gap_out_count}")
+    print(f"GREEN EXTENSION USED: {validation.green_extension_count} TIMES")
+    print(f"CONTROLLER SCORE: {score:.0f}/100")
+    validation.print_validation_status()
+    return score
+
+
+def _capture_snapshot(
+    lanes: List[LaneState],
+    state: ControllerState,
+    cycle: int,
+    elapsed_seconds: int,
+    green_id: int,
+    countdown: int,
+    max_green: int,
+    gap_out_status: str,
+    target_pct: float,
+    gap_out_thresh: int,
+    time_elapsed: int,
+    phase_mode: str,
+    config: RunConfig,
+    validation: ValidationEngine,
+    logger: Optional[CSVTrafficLogger],
+) -> None:
+    if config.show_display:
+        display_system(
+            lanes, state, green_id, countdown, max_green, cycle, gap_out_status,
+            target_pct, gap_out_thresh, time_elapsed, phase_mode
+        )
+    else:
+        _set_signal_states(lanes, green_id, phase_mode, countdown, time_elapsed)
+
+    # MQTT Publishing - Publish PLC signal states
+    # This is independent of traffic control logic and failures are gracefully handled
+    if MQTT_AVAILABLE:
+        try:
+            plc_data = _mqtt_payload_from_state(lanes, green_id, state)
+            mqtt_publisher.publish_signal_state(plc_data)
+        except Exception as e:
+            print(f"[MQTT ERROR] {e}")
+            # Continue operation - MQTT failure must never stop traffic control
+
+    validation.update_metrics(lanes, state, elapsed_seconds)
+    if logger is not None:
+        logger.append_rows(cycle, lanes, validation.network_health, validation.throughput)
+
+
+def _advance_simulation_second(elapsed_seconds: int, config: RunConfig) -> int:
+    if config.realtime:
+        time.sleep(1)
+    return elapsed_seconds + 1
+
+
+def _should_stop_run(cycle: int, elapsed_seconds: int, config: RunConfig) -> bool:
