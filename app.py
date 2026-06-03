@@ -818,6 +818,58 @@ def _lane_video_worker(lane_id, filepath):
         state['status'] = 'done'
 
 
+def _lane_image_worker(lane_id, filepath):
+    """Process a single image for one lane: detect vehicles, set count, show annotated preview."""
+    state = lane_feed_state[lane_id]
+    try:
+        frame = cv2.imread(filepath)
+        if frame is None:
+            # Try PIL for AVIF/WebP etc.
+            try:
+                from PIL import Image
+                pil_img = Image.open(filepath).convert('RGB')
+                frame = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+            except Exception as e:
+                with state['lock']:
+                    state['status'] = 'error'
+                    state['error'] = f'Could not read image: {str(e)}'
+                    state['active'] = False
+                return
+
+        # Resize if too large
+        h, w = frame.shape[:2]
+        if w > 1920 or h > 1920:
+            scale = 1920 / max(w, h)
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+
+        with state['lock']:
+            state['status'] = 'processing'
+
+        # Run detection
+        annotated, count = _count_vehicles_in_frame(frame)
+        _push_lane_count(lane_id, count)
+
+        # Encode annotated frame as JPEG for preview
+        ret2, buf = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        with state['lock']:
+            state['vehicle_count'] = count
+            if ret2:
+                state['latest_frame'] = buf.tobytes()
+            state['status'] = 'done'
+            state['active'] = True  # Keep active so preview stays visible
+
+    except Exception as e:
+        with state['lock']:
+            state['status'] = 'error'
+            state['error'] = str(e)
+            state['active'] = False
+    finally:
+        try:
+            os.remove(filepath)
+        except Exception:
+            pass
+
+
 def _lane_live_worker(lane_id, source):
     """Background thread: stream a live camera/RTSP source for one lane."""
     state = lane_feed_state[lane_id]
@@ -899,8 +951,12 @@ def lane_upload(lane_id):
 
     file = request.files['file']
     ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
-    if ext not in ALLOWED_VIDEO_EXTENSIONS:
-        return jsonify({'error': f'Unsupported type: .{ext}. Upload a video file.'}), 400
+
+    is_video = ext in ALLOWED_VIDEO_EXTENSIONS
+    is_image = ext in ALLOWED_IMAGE_EXTENSIONS
+
+    if not is_video and not is_image:
+        return jsonify({'error': f'Unsupported type: .{ext}. Upload a video or image file.'}), 400
 
     # Stop any existing processing for this lane
     state = lane_feed_state[lane_id]
@@ -911,20 +967,35 @@ def lane_upload(lane_id):
     upload_path = os.path.join(UPLOAD_FOLDER, upload_filename)
     file.save(upload_path)
 
-    with state['lock']:
-        state['active'] = True
-        state['mode'] = 'video'
-        state['vehicle_count'] = 0
-        state['latest_frame'] = None
-        state['error'] = None
-        state['status'] = 'processing'
+    if is_video:
+        with state['lock']:
+            state['active'] = True
+            state['mode'] = 'video'
+            state['vehicle_count'] = 0
+            state['latest_frame'] = None
+            state['error'] = None
+            state['status'] = 'processing'
 
-    t = threading.Thread(target=_lane_video_worker, args=(lane_id, upload_path), daemon=True)
-    with state['lock']:
-        state['thread'] = t
-    t.start()
+        t = threading.Thread(target=_lane_video_worker, args=(lane_id, upload_path), daemon=True)
+        with state['lock']:
+            state['thread'] = t
+        t.start()
+        return jsonify({'success': True, 'lane': lane_id, 'mode': 'video'})
 
-    return jsonify({'success': True, 'lane': lane_id, 'mode': 'video'})
+    else:  # is_image
+        with state['lock']:
+            state['active'] = True
+            state['mode'] = 'image'
+            state['vehicle_count'] = 0
+            state['latest_frame'] = None
+            state['error'] = None
+            state['status'] = 'processing'
+
+        t = threading.Thread(target=_lane_image_worker, args=(lane_id, upload_path), daemon=True)
+        with state['lock']:
+            state['thread'] = t
+        t.start()
+        return jsonify({'success': True, 'lane': lane_id, 'mode': 'image'})
 
 
 @app.route('/api/lane/<lane_id>/start_live', methods=['POST'])
