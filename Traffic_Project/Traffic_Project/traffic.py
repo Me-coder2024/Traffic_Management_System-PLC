@@ -998,3 +998,203 @@ def _advance_simulation_second(elapsed_seconds: int, config: RunConfig) -> int:
 
 
 def _should_stop_run(cycle: int, elapsed_seconds: int, config: RunConfig) -> bool:
+    if config.max_cycles is not None and cycle >= config.max_cycles:
+        return True
+    if config.max_seconds is not None and elapsed_seconds >= config.max_seconds:
+        return True
+    return False
+
+
+def _build_result(
+    validation: ValidationEngine,
+    state: ControllerState,
+    initial_total_queue: int,
+    elapsed_seconds: int,
+    stable: bool,
+    mode_label: str,
+) -> Dict[str, object]:
+    queue_reduction = initial_total_queue - validation.total_queue
+    score = _compute_controller_score(validation, state, initial_total_queue)
+    return {
+        "mode": mode_label,
+        "elapsed_seconds": elapsed_seconds,
+        "average_wait": validation.average_wait_time,
+        "max_wait": validation.max_wait_time,
+        "throughput": validation.throughput,
+        "vehicles_cleared": state.total_throughput,
+        "queue_reduction": queue_reduction,
+        "network_health": validation.network_health,
+        "starvation_events": validation.starvation_events,
+        "green_extensions": validation.green_extensions,
+        "gap_out_events": validation.gap_out_events,
+        "validation_passed": not validation.failure_reasons,
+        "validation_reason": validation.latest_failure(),
+        "controller_score": score,
+        "stable": stable and not validation.failure_reasons,
+    }
+
+
+# ---------------------------------------------------------------------------
+# MAIN CONTROL LOOP
+# ---------------------------------------------------------------------------
+
+def run_controller(
+    lanes: List[LaneState],
+    config: Optional[RunConfig] = None,
+) -> Dict[str, object]:
+    config = config or RunConfig()
+    state = ControllerState()
+    cycle = 0
+    elapsed_seconds = 0
+    initial_total_queue = sum(l.vehicles for l in lanes)
+    state.ai.previous_queue = initial_total_queue
+    validation = ValidationEngine(lanes)
+    logger = CSVTrafficLogger() if config.log_to_csv else None
+    stable = True
+
+    try:
+        while True:
+            if _should_stop_run(cycle, elapsed_seconds, config):
+                break
+
+            cycle += 1
+            state.cycle_throughput = 0  # Reset per-cycle counter
+            next_green_id = select_allocated_lane(lanes, state)
+            validation.record_service(next_green_id, elapsed_seconds)
+            ai_max_green, target_pct, gap_out_thresh = state.ai.compute_clearance_plan(next_green_id, lanes)
+            phase_green_cap = _get_max_green(lanes)
+            gap_out_status = ""
+            green_lane_obj = next(l for l in lanes if l.lane_id == next_green_id)
+
+            # ZERO-DEMAND PHASE SKIPPING
+            if green_lane_obj.vehicles == 0:
+                gap_out_status = f"Lane {next_green_id} Empty! Instant Phase Skip Triggered (Saved {ai_max_green}s)"
+                _capture_snapshot(
+                    lanes, state, cycle, elapsed_seconds, next_green_id, 0, ai_max_green,
+                    gap_out_status, target_pct, gap_out_thresh, 0, "GREEN", config,
+                    validation, logger
+                )
+                elapsed_seconds = _advance_simulation_second(elapsed_seconds, config)
+                validation.validate_snapshot(lanes, state, next_green_id, elapsed_seconds, 0, 0)
+                _phase_cooldown_step(lanes)
+                _refresh_next_selection(lanes, state)
+                elapsed_seconds = _run_transition_phase(
+                    lanes, state, next_green_id, cycle, gap_out_status, target_pct,
+                    gap_out_thresh, YELLOW_TIME, "YELLOW", ai_max_green, config,
+                    validation, logger, elapsed_seconds
+                )
+                elapsed_seconds = _run_transition_phase(
+                    lanes, state, next_green_id, cycle, gap_out_status, target_pct,
+                    gap_out_thresh, ALL_RED_TIME, "ALL_RED", ai_max_green, config,
+                    validation, logger, elapsed_seconds
+                )
+                state.allocation_phase += 1
+                if state.allocation_phase >= NUM_LANES:
+                    state.allocation_phase = 0
+
+                validation.update_metrics(lanes, state, elapsed_seconds)
+                _print_performance_report(validation, state, initial_total_queue)
+                stable = stable and not validation.failure_reasons
+                continue
+
+            time_elapsed_this_phase = 0
+            green_window = ai_max_green
+            extensions_used = 0
+            phase_completed = False
+            gap_out_triggered = False
+            stop_requested = False
+
+            while not phase_completed:
+                display_limit = ai_max_green if extensions_used == 0 else phase_green_cap
+
+                for countdown in range(green_window, 0, -1):
+                    # FIX #3: Display pre-update state FIRST so the countdown timer
+                    # and vehicle counts shown are in sync. Update happens after the
+                    # sleep, so gap-out decisions use the correct post-tick counts and
+                    # the "Saved Xs" figure matches exactly what will be skipped.
+                    _capture_snapshot(
+                        lanes, state, cycle, elapsed_seconds, next_green_id, countdown,
+                        display_limit, gap_out_status, target_pct, gap_out_thresh,
+                        time_elapsed_this_phase, "GREEN", config, validation, logger
+                    )
+                    elapsed_seconds = _advance_simulation_second(elapsed_seconds, config)
+                    time_elapsed_this_phase += 1
+                    update_traffic_per_second(lanes, next_green_id, time_elapsed_this_phase, state,
+                                              api_mode=getattr(config, 'api_mode', False))
+                    validation.detect_starvation(lanes)
+                    validation.validate_snapshot(
+                        lanes, state, next_green_id, elapsed_seconds,
+                        time_elapsed_this_phase, extensions_used
+                    )
+
+                    if _should_stop_run(cycle, elapsed_seconds, config):
+                        stop_requested = True
+                        phase_completed = True
+                        break
+
+                    # DYNAMIC GAP-OUT LIMIT
+                    # After this tick, countdown-1 seconds would remain -> exact savings.
+                    if time_elapsed_this_phase >= MIN_GREEN and green_lane_obj.vehicles <= gap_out_thresh:
+                        gap_out_status = (
+                            f"Lane {next_green_id} Hit Dynamic Target! "
+                            f"Gap-Out triggered (Saved {countdown - 1}s)"
+                        )
+                        validation.record_gap_out()
+                        _capture_snapshot(
+                            lanes, state, cycle, elapsed_seconds, next_green_id,
+                            countdown - 1, display_limit, gap_out_status, target_pct,
+                            gap_out_thresh, time_elapsed_this_phase, "GREEN", config,
+                            validation, logger
+                        )
+                        elapsed_seconds = _advance_simulation_second(elapsed_seconds, config)
+                        validation.validate_snapshot(
+                            lanes, state, next_green_id, elapsed_seconds,
+                            time_elapsed_this_phase, extensions_used
+                        )
+                        gap_out_triggered = True
+                        phase_completed = True
+                        break
+
+                if gap_out_triggered or stop_requested:
+                    break
+
+                remaining_green_cap = phase_green_cap - time_elapsed_this_phase
+                if extensions_used >= MAX_GREEN_EXTENSIONS:
+                    phase_completed = True
+                elif remaining_green_cap < GREEN_EXTENSION_TIME:
+                    phase_completed = True
+                elif _should_extend_green(lanes, next_green_id):
+                    green_window = GREEN_EXTENSION_TIME
+                    gap_out_status = "GREEN EXTENSION ACTIVATED (+5s)"
+                    extensions_used += 1
+                    validation.record_green_extension()
+                else:
+                    phase_completed = True
+
+            _phase_cooldown_step(lanes, next_green_id)
+            _refresh_next_selection(lanes, state)
+            elapsed_seconds = _run_transition_phase(
+                lanes, state, next_green_id, cycle, gap_out_status, target_pct,
+                gap_out_thresh, YELLOW_TIME, "YELLOW", ai_max_green, config,
+                validation, logger, elapsed_seconds
+            )
+            elapsed_seconds = _run_transition_phase(
+                lanes, state, next_green_id, cycle, gap_out_status, target_pct,
+                gap_out_thresh, ALL_RED_TIME, "ALL_RED", ai_max_green, config,
+                validation, logger, elapsed_seconds
+            )
+
+            state.allocation_phase += 1
+            if state.allocation_phase >= NUM_LANES:
+                state.allocation_phase = 0
+
+            validation.update_metrics(lanes, state, elapsed_seconds)
+            _print_performance_report(validation, state, initial_total_queue)
+            stable = stable and not validation.failure_reasons
+
+            if stop_requested or _should_stop_run(cycle, elapsed_seconds, config):
+                break
+
+    except KeyboardInterrupt:
+        if config.show_display:
+            _clear()
