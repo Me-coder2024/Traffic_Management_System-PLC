@@ -549,15 +549,25 @@ function buildLaneCards() {
             <div class="lane-controls">
                 <div class="control-tabs">
                     <button class="control-tab active" id="tab_btn_upload_${lane}" onclick="switchTab('${lane}', 'upload')">📤 Video</button>
+                    <button class="control-tab" id="tab_btn_image_${lane}" onclick="switchTab('${lane}', 'image')">📷 Image</button>
                     <button class="control-tab" id="tab_btn_live_${lane}" onclick="switchTab('${lane}', 'live')">📹 Live</button>
                 </div>
                 
-                <!-- Upload Tab Content -->
+                <!-- Video Upload Tab Content -->
                 <div class="tab-content active" id="tab_upload_${lane}">
                     <div class="upload-input-wrap">
                         <label class="file-label" for="file_input_${lane}" id="file_label_${lane}">Choose MP4 Video</label>
-                        <input type="file" id="file_input_${lane}" class="file-input" accept="video/mp4,video/x-m4v,video/*" onchange="handleFileSelect('${lane}')">
+                        <input type="file" id="file_input_${lane}" class="file-input" accept="video/mp4,video/x-m4v,video/*" onchange="handleFileSelect('${lane}', 'video')">
                         <button class="action-btn" onclick="uploadVideo('${lane}')">Upload</button>
+                    </div>
+                </div>
+
+                <!-- Image Upload Tab Content -->
+                <div class="tab-content" id="tab_image_${lane}">
+                    <div class="upload-input-wrap">
+                        <label class="file-label" for="img_input_${lane}" id="img_label_${lane}">Choose Image (jpg, png, webp...)</label>
+                        <input type="file" id="img_input_${lane}" class="file-input" accept="image/png,image/jpeg,image/jpg,image/webp,image/avif,image/bmp,image/tiff" onchange="handleFileSelect('${lane}', 'image')">
+                        <button class="action-btn" onclick="uploadImage('${lane}')">Detect</button>
                     </div>
                 </div>
 
@@ -693,30 +703,80 @@ document.getElementById('pushBtn').addEventListener('click', async () => {
 
 function switchTab(lane, mode) {
     const uploadBtn = document.getElementById(`tab_btn_upload_${lane}`);
+    const imageBtn = document.getElementById(`tab_btn_image_${lane}`);
     const liveBtn = document.getElementById(`tab_btn_live_${lane}`);
     const uploadTab = document.getElementById(`tab_upload_${lane}`);
+    const imageTab = document.getElementById(`tab_image_${lane}`);
     const liveTab = document.getElementById(`tab_live_${lane}`);
+
+    // Reset all
+    [uploadBtn, imageBtn, liveBtn].forEach(b => b.classList.remove('active'));
+    [uploadTab, imageTab, liveTab].forEach(t => t.classList.remove('active'));
 
     if (mode === 'upload') {
         uploadBtn.classList.add('active');
-        liveBtn.classList.remove('active');
         uploadTab.classList.add('active');
-        liveTab.classList.remove('active');
+    } else if (mode === 'image') {
+        imageBtn.classList.add('active');
+        imageTab.classList.add('active');
     } else {
-        uploadBtn.classList.remove('active');
         liveBtn.classList.add('active');
-        uploadTab.classList.remove('active');
         liveTab.classList.add('active');
     }
 }
 
-function handleFileSelect(lane) {
-    const input = document.getElementById(`file_input_${lane}`);
-    const label = document.getElementById(`file_label_${lane}`);
-    if (input.files && input.files.length > 0) {
-        label.textContent = input.files[0].name;
+function handleFileSelect(lane, type) {
+    if (type === 'image') {
+        const input = document.getElementById(`img_input_${lane}`);
+        const label = document.getElementById(`img_label_${lane}`);
+        if (input.files && input.files.length > 0) {
+            label.textContent = input.files[0].name;
+        } else {
+            label.textContent = 'Choose Image (jpg, png, webp...)';
+        }
     } else {
-        label.textContent = 'Choose MP4 Video';
+        const input = document.getElementById(`file_input_${lane}`);
+        const label = document.getElementById(`file_label_${lane}`);
+        if (input.files && input.files.length > 0) {
+            label.textContent = input.files[0].name;
+        } else {
+            label.textContent = 'Choose MP4 Video';
+        }
+    }
+}
+
+async function uploadImage(lane) {
+    const input = document.getElementById(`img_input_${lane}`);
+    if (!input.files || input.files.length === 0) {
+        alert('Please select an image file first.');
+        return;
+    }
+    
+    const file = input.files[0];
+    const formData = new FormData();
+    formData.append('file', file);
+
+    const statusBadge = document.getElementById(`status_badge_${lane}`);
+    statusBadge.className = 'status-badge processing';
+    statusBadge.textContent = 'Detecting...';
+
+    try {
+        const res = await fetch(`/api/lane/${lane}/upload`, {
+            method: 'POST',
+            body: formData
+        });
+        const result = await res.json();
+        if (result.success) {
+            console.log(`Uploaded image for ${lane}`);
+            pollAllLaneCounts();
+        } else {
+            statusBadge.className = 'status-badge error';
+            statusBadge.textContent = result.error || 'Upload failed';
+        }
+    } catch (e) {
+        statusBadge.className = 'status-badge error';
+        statusBadge.textContent = 'Error uploading';
+        console.error(e);
     }
 }
 
@@ -796,10 +856,13 @@ async function stopLane(lane) {
         const result = await res.json();
         if (result.success) {
             console.log(`Stopped lane ${lane}`);
-            // Reset file input and label
-            const input = document.getElementById(`file_input_${lane}`);
-            input.value = '';
-            handleFileSelect(lane);
+            // Reset file inputs and labels
+            const videoInput = document.getElementById(`file_input_${lane}`);
+            videoInput.value = '';
+            handleFileSelect(lane, 'video');
+            const imgInput = document.getElementById(`img_input_${lane}`);
+            imgInput.value = '';
+            handleFileSelect(lane, 'image');
             pollAllLaneCounts();
         } else {
             statusBadge.className = 'status-badge error';
@@ -840,14 +903,28 @@ async function pollAllLaneCounts() {
             }
 
             // Update preview feed display
-            if (laneState.status === 'processing' || laneState.status === 'streaming') {
-                stopBtn.style.display = 'block';
+            const isActive = laneState.status === 'processing' || laneState.status === 'streaming';
+            const isImageDone = laneState.status === 'done' && laneState.mode === 'image';
+
+            if (isActive || isImageDone) {
+                if (isActive) {
+                    stopBtn.style.display = 'block';
+                } else {
+                    stopBtn.style.display = 'none';
+                }
                 placeholder.style.display = 'none';
                 img.style.display = 'block';
                 
-                // Set MJPEG feed if not already loaded
-                if (!img.src || !img.src.includes(`/api/lane/${lane}/feed`)) {
-                    img.src = `/api/lane/${lane}/feed?t=` + new Date().getTime();
+                if (isImageDone) {
+                    // For images: show the static annotated frame
+                    if (!img.src || !img.src.includes(`/api/lane/${lane}/feed`)) {
+                        img.src = `/api/lane/${lane}/feed?t=` + new Date().getTime();
+                    }
+                } else {
+                    // For video/live: set MJPEG stream
+                    if (!img.src || !img.src.includes(`/api/lane/${lane}/feed`)) {
+                        img.src = `/api/lane/${lane}/feed?t=` + new Date().getTime();
+                    }
                 }
             } else {
                 stopBtn.style.display = 'none';
